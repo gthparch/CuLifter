@@ -98,12 +98,11 @@ class NVVMLifter(Lifter):
         self._guarded_tmem_entries = set()
         for func in module.functions:
             if module.isa == "sm_100a":
-                guarded_bytes = 0
-                if (func.name in getattr(self.elf, "guarded_tmem_entries", ()) and
-                        not self._dynamic_shared_detected):
-                    guarded_bytes = self.elf.shared_sizes.get(func.name, 0)
+                static_bytes = (0 if getattr(self, "_dynamic_shared_detected", False) else
+                                getattr(self.elf, "shared_sizes", {}).get(func.name, 0))
+                guarded_bytes = static_bytes if func.name in getattr(self.elf, "guarded_tmem_entries", ()) else 0
                 guarded_pair = recover_tmem_pair(func, guarded_bytes)
-                if recover_single_aligned(func, guarded_bytes) or guarded_pair:
+                if recover_single_aligned(func, guarded_bytes, static_bytes) or guarded_pair:
                     self._guarded_tmem_entries.add(func.name)
                 recover_guarded_mma_constants(func)
                 recover_split_transfers(func)

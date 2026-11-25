@@ -1,0 +1,93 @@
+"""Three live slots (32, 32, 64) excerpted from the 12.9 and 13.3 split MX cubins.
+
+The fixtures retain the allocation and release code and the shared trap routines.
+"""
+from pathlib import Path
+
+import pytest
+
+from parse.parser import SaSSParser
+from sir.module import Module
+from transform.tmem_column import recover_single_aligned
+
+
+def recover(version, changes=(), size=0xc14, permit=True):
+    source = (Path(__file__).parent / "sm100_optest" / f"column_lifetimes_{version}.sass").read_text()
+    for old, new in changes:
+        assert source.count(old) == 1
+        source = source.replace(old, new)
+    func, = Module("slots", SaSSParser(source, None)).functions
+    guarded = recover_single_aligned(func, size if permit and version == 12 else 0, size)
+    return func.instructions, bool(guarded)
+
+
+@pytest.mark.parametrize("version", [12, 13])
+@pytest.mark.parametrize("reverse", [False, True])
+def test_independent_slots_and_release_order(version, reverse):
+    base = "UR17" if version == 12 else "UR13"
+    later = "UR4" if version == 12 else "UR13"
+    changes = []
+    if reverse:
+        changes = [(f"LDS R0, [{base}+0x808]", f"LDS R0, [{base}+0x8ff]"),
+                   (f"LDS R0, [{later}+0x80c]", f"LDS R0, [{later}+0x808]"),
+                   (f"LDS R0, [{base}+0x8ff]", f"LDS R0, [{base}+0x80c]")]
+    insts, guarded = recover(version, changes)
+    allocs = [i for i in insts if i.opcodes == ["TMEMALLOC1"]]
+    assert [[o.immediate_value for o in i.operands] for i in allocs] == [[0xc08, 32], [0xc0c, 32], [0xc10, 64]]
+    assert guarded == (version == 12)
+    assert len({int(i.id, 16) for i in insts}) == len(insts)
+    finds = [i for i in insts if i.opcodes[-1] == "ALLOCATED"]
+    assert [i.operands[2].immediate_value for i in finds] == [0xc08, 0xc08, 0xc0c, 0xc0c, 0xc10, 0xc10]
+    assert [i.operands[-1].immediate_value for i in insts if i.opcodes[-1] == "ALIGNED_RELEASE"] == [32, 32, 64]
+
+
+@pytest.mark.parametrize("version,old,new", [
+    (12, "/*0630*/ MOV R4, 0x660", "/*0630*/ MOV R4, 0x670"),
+    (12, "/*0700*/ MOV R0, 0x40", "/*0700*/ MOV R0, 0x44"),
+    (12, "/*0750*/ @P0 BRA 0x950", "/*0750*/ @!P0 BRA 0x950"),
+    (12, "/*08a0*/ VIADD R5, R3.reuse, 0x10", "/*08a0*/ VIADD R5, R3, 0xf"),
+    (12, "/*0970*/ STS [R7+0x80c]", "/*0970*/ STS [R7+0x808]"),
+    (12, "/*0660*/ WARPSYNC.ALL", "/*0660*/ @P0 BRA 0x810"),
+    (12, "/*2530*/ ULEA UR4, UR5, UR4, 0x18", "/*2530*/ ULEA UR4, -UR5, UR4, 0x18"),
+    (12, "/*2540*/ LDS R0, [UR4+0x80c]", "/*2540*/ LDS R0, [UR4+0x808]"),
+    (12, "/*2520*/ IMAD.MOV.U32 R3, RZ, RZ, 0x1", "/*2520*/ IMAD.MOV.U32 R3, RZ, RZ, 0x3"),
+    (13, "/*1d60*/ NOP", "/*1d60*/ BRX R4, 0x0"),
+    (13, "/*04e0*/ STS [UR13+0x808], R0", "/*04e0*/ STS [UR13+0x808]"),
+    (13, "/*0060*/ ULEA UR13, UR4, UR14", "/*0060*/ ULEA UR13, -UR4, UR14"),
+    (13, "/*04c0*/ ATOMS.OR RZ, [UR6+0x14]", "/*04c0*/ ATOMS.OR RZ, [UR6+0x18]"),
+    (13, "/*04d0*/ ATOMS.OR RZ, [UR6+0x18]", "/*04d0*/ ATOMS.OR RZ, [UR6+0x14]"),
+    (13, "/*0680*/ STS [UR13+0x80c]", "/*0680*/ STS [UR13+0x808]"),
+    (13, "/*0690*/ WARPSYNC.ALL", "/*0690*/ @P0 BRA 0x610"),
+    (13, "/*1d60*/ NOP", "/*1d60*/ @P0 UMOV UR13, 0x400"),
+    (13, "/*1d60*/ NOP", "/*1d60*/ @P0 BRA 0x1dd0"),
+    (13, "/*1d70*/ LDS R0, [UR13+0x80c]", "/*1d70*/ LDS R0, [UR13+0x808]"),
+    (13, "/*1d90*/ IMAD.MOV.U32 R5, RZ, RZ, 0x1", "/*1d90*/ IMAD.MOV.U32 R5, RZ, RZ, 0x3"),
+])
+def test_ambiguous_or_incomplete_set_stays_unmodified(version, old, new):
+    insts, guarded = recover(version, [(old, new)])
+    assert not guarded
+    assert not any(i.opcodes[-1] in ("TMEMALLOC1", "ALLOCATED", "ALIGNED_RELEASE") for i in insts)
+
+
+@pytest.mark.parametrize("version,static_size,permit", [(12, 0xc0c, True), (13, 0xc0c, True), (12, 0xc14, False)])
+def test_reserved_field_and_all_slot_bounds(version, static_size, permit):
+    insts, _ = recover(version, size=static_size, permit=permit)
+    assert not any(i.opcodes == ["TMEMALLOC1"] for i in insts)
+
+def test_release_cannot_use_a_handle_loaded_before_allocation():
+    insts, _ = recover(13, [
+        ("/*0390*/ WARPSYNC.ALL", "/*0070*/ LDS R18, [UR13+0x808] ; /* 0x0 */\n/*0390*/ WARPSYNC.ALL"),
+        ("/*1b30*/ LDS R0, [UR13+0x808]", "/*1b30*/ MOV R0, R18"),
+    ])
+    assert not any(i.opcodes == ["TMEMALLOC1"] for i in insts)
+
+
+@pytest.mark.parametrize("version", [12, 13])
+def test_release_of_unique_slots_with_swapped_sizes_is_rejected(version):
+    reg = "UR4" if version == 12 else "UR13"
+    insts, _ = recover(version, [
+        (f"LDS R0, [{reg}+0x80c]", f"LDS R0, [{reg}+0x8ff]"),
+        (f"LDS R0, [{reg}+0x810]", f"LDS R0, [{reg}+0x80c]"),
+        (f"LDS R0, [{reg}+0x8ff]", f"LDS R0, [{reg}+0x810]"),
+    ])
+    assert not any(i.opcodes[-1] in ("TMEMALLOC1", "ALLOCATED", "ALIGNED_RELEASE") for i in insts)

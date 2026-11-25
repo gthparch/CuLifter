@@ -263,10 +263,13 @@ def _recover_single_guarded(insts, by_pc, first, retry, free, static_bytes, form
     return True
 
 
-def recover_single_aligned(func, guarded_static_bytes=0):
-    """Issue one collective before ptxas elects the lane that records ownership."""
+def recover_single_aligned(func, guarded_static_bytes=0, static_bytes=0):
+    """Recover CTA-group-1 collectives before the elections that publish ownership."""
     insts = func.instructions
     sites = [i for i, inst in enumerate(insts) if inst.opcodes[0] == "UTCATOMSWS"]
+    if len(sites) > 3:
+        from transform.tmem_lifetimes import recover_lifetimes
+        return recover_lifetimes(insts, sites, guarded_static_bytes, static_bytes)
     if len(sites) != 3:
         return
     first, retry, free = sites
