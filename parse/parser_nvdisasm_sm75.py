@@ -1,5 +1,6 @@
 import re
 
+from sir.controlcode import ControlCode
 from sir.function import Function
 
 from parse.parser_base import SaSSParserBase
@@ -8,6 +9,7 @@ from parse.parser_base import SaSSParserBase
 _TYPE_RE = re.compile(r"^\s*\.type\s+(?P<name>[A-Za-z_][\w\.]*)\s*,\s*@function\b")
 _LABEL_RE = re.compile(r"^\s*(?P<label>[$A-Za-z_\.][\w\.$]*)\s*:\s*$")
 _INSTR_RE = re.compile(r"^\s*/\*(?P<addr>[0-9a-fA-F]+)\*/\s*(?P<body>.+?)\s*$")
+_UPPER_WORD_RE = re.compile(r"^\s*/\*\s*(0x[0-9a-fA-F]{16})\s*\*/\s*$")
 _SECTION_RE = re.compile(r"^\s*\.section\s+(?P<name>[^\s,]+)")
 
 
@@ -90,7 +92,7 @@ class SaSSParser_NVDisasm_SM75(SaSSParserBase):
                         )
                         insts.append(inst)
 
-                    curr_func.instructions = insts
+                    curr_func.instructions = self._with_control_codes(insts, curr_lines)
                     funcs.append(curr_func)
                     curr_name = None
                     curr_lines = []
@@ -175,7 +177,7 @@ class SaSSParser_NVDisasm_SM75(SaSSParserBase):
                             )
                             insts.append(inst)
 
-                        curr_func.instructions = insts
+                        curr_func.instructions = self._with_control_codes(insts, curr_lines)
                         funcs.append(curr_func)
 
                     curr_name = label
@@ -246,10 +248,25 @@ class SaSSParser_NVDisasm_SM75(SaSSParserBase):
                 )
                 insts.append(inst)
 
-            curr_func.instructions = insts
+            curr_func.instructions = self._with_control_codes(insts, curr_lines)
             funcs.append(curr_func)
 
         return funcs
+
+    @staticmethod
+    def _with_control_codes(insts, lines):
+        # With -hex nvdisasm prints the high 64 bits on a separate line,
+        # exactly as cuobjdump does. Unencoded listings have no such line.
+        by_pc = {int(inst.id, 16): inst for inst in insts}
+        for i, line in enumerate(lines[1:]):
+            high = _UPPER_WORD_RE.match(line)
+            if high:
+                instruction = _INSTR_RE.match(lines[i])
+                if instruction:
+                    pc = int(instruction["addr"], 16)
+                    if pc in by_pc:
+                        by_pc[pc].set_ctl_code(ControlCode.from_sm75_upper_word(high[1]))
+        return insts
 
     def _resolve_label_refs(self, body, label_map, function_name):
         # nvdisasm's RET.REL.NODEC prints the function base as `(name);

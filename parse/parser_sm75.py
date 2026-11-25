@@ -58,22 +58,6 @@ class SaSSParser_SM75(SaSSParserBase):
             
     # Parse control code 
     def parse_control_code(self, Content, ControlCodes):
-        Content = Content.replace("/*", "")
-        Content = Content.replace(" ", "")
-
-        # This parsing process is correspoinding to Volta and Turing architecture, which 
-        # has one 17-bits sections in the top part of 128-bits instruction
-
-        # Extract control sections
-        Sec = Content[2 : 8]
-
-        SecNum = int("0x" + Sec, 16) & int("0xffffe", 16)
-        
-        Stall = (SecNum & 15) >> 0
-        Yield = (SecNum & 16) >> 4
-        WrtB  = (SecNum & 224) >> 5
-        ReadB = (SecNum & 1792) >> 8
-        WaitB = (SecNum & 129024) >> 11
-        ControlCodes.append(ControlCode(Content, WaitB, ReadB, WrtB, Yield, Stall))
-        
+        content = Content.replace("/*", "").strip()
+        ControlCodes.append(ControlCode.from_sm75_upper_word(content))
         return ControlCodes

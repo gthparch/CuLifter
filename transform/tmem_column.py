@@ -4,6 +4,7 @@ from pathlib import Path
 
 from sir.instruction import Instruction
 from sir.operand import Operand
+from transform.tmem_lifetimes import recover_lifetimes
 from transform.tmem_pair import _compile, _match, _registers, _single_entry, _unknown_control_target
 
 
@@ -268,7 +269,6 @@ def recover_single_aligned(func, guarded_static_bytes=0, static_bytes=0):
     insts = func.instructions
     sites = [i for i, inst in enumerate(insts) if inst.opcodes[0] == "UTCATOMSWS"]
     if len(sites) > 3:
-        from transform.tmem_lifetimes import recover_lifetimes
         return recover_lifetimes(insts, sites, guarded_static_bytes, static_bytes)
     if len(sites) != 3:
         return
@@ -287,9 +287,13 @@ def recover_single_aligned(func, guarded_static_bytes=0, static_bytes=0):
         if match and release:
             break
     else:
-        if guarded_static_bytes:
-            return any(_recover_single_guarded(insts, by_pc, first, retry, free, guarded_static_bytes, form)
-                       for form in ("129", "129_unit", "129_scheduled", "129_multi", "129_multi_gpr", "129_unit_gpr", "129_multi_slot_reuse", "129_multi_local_slot"))
+        if guarded_static_bytes and any(
+                _recover_single_guarded(insts, by_pc, first, retry, free, guarded_static_bytes, form)
+                for form in ("129", "129_unit", "129_scheduled", "129_multi", "129_multi_gpr",
+                             "129_unit_gpr", "129_multi_slot_reuse", "129_multi_local_slot")):
+            return True
+        if static_bytes:
+            return recover_lifetimes(insts, sites, guarded_static_bytes, static_bytes)
         return
     matched, _, regs = match
     released, _, release_regs = release

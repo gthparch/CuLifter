@@ -91,3 +91,32 @@ def test_release_of_unique_slots_with_swapped_sizes_is_rejected(version):
         (f"LDS R0, [{reg}+0x8ff]", f"LDS R0, [{reg}+0x810]"),
     ])
     assert not any(i.opcodes[-1] in ("TMEMALLOC1", "ALLOCATED", "ALIGNED_RELEASE") for i in insts)
+
+
+@pytest.mark.parametrize("version,old,new", [
+    (12, "", ""),
+    (12, "/*21b0*/ IMAD.MOV.U32 R4, RZ, RZ, R2", "/*21b0*/ IMAD.MOV.U32 R4, RZ, RZ, R6"),
+    (12, "/*21c0*/ IMAD.MOV.U32 R5, RZ, RZ, 0x0", "/*21c0*/ IMAD.MOV.U32 R7, RZ, RZ, 0x0"),
+    (12, "/*1f20*/ LOP3.LUT R0, R3, 0xffff", "/*1f20*/ LOP3.LUT R0, R0, 0xffff"),
+    (13, "", ""),
+    (13, "/*12f0*/ DEPBAR.LE SB1", "/*12f0*/ DEPBAR.LE SB2"),
+    (13, "0x000e240008000800", "0x000ea40008000800"),
+    (13, "     /* 0x000e640008000800 */", ""),
+])
+@pytest.mark.parametrize("nvdisasm", [False, True])
+def test_single_placement_lifetime(version, old, new, nvdisasm):
+    # Preserve hardware barrier assignments from both disassemblers' -hex
+    # listings. The 13.3 retry uses a different scoreboard than the first FIND.
+    source = (Path(__file__).parent / "sm100_optest" / f"column_placement_{version}.sass").read_text()
+    if old:
+        assert source.count(old) == 1
+        source = source.replace(old, new)
+    if nvdisasm:
+        header = ".target sm_100a\n.section .nv.info\n.section .text.scale_placement\n"
+        source = header + ".type scale_placement,@function\nscale_placement:\n" + source.split("\n", 2)[2]
+    func, = Module("placement", SaSSParser(source, None)).functions
+    guarded = recover_single_aligned(func, 0x1a0c if version == 12 else 0, 0x1a0c)
+    allocs = [i for i in func.instructions if i.opcodes == ["TMEMALLOC1"]]
+    assert [[o.immediate_value for o in i.operands] for i in allocs] == ([] if old else [[0x1a08, 32]])
+    assert bool(guarded) == (not old and version == 12)
+    assert sum(i.opcodes[-1] == "ALIGNED_RELEASE" for i in func.instructions) == len(allocs)

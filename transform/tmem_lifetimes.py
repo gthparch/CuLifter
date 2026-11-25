@@ -16,7 +16,8 @@ def _require(condition):
         raise _Unproven
 
 
-_TRAP = _compile(["BPT.TRAP 0x1", "IMAD.MOV.U32 R3, RZ, RZ, 0x0", "RET.REL.NODEC R2 0x0"])
+_TRAPS = [_compile(["BPT.TRAP 0x1", *copy_pc, "IMAD.MOV.U32 R3, RZ, RZ, 0x0", "RET.REL.NODEC R2 0x0"])
+          for copy_pc in ([], ["IMAD.MOV.U32 R2, RZ, RZ, R4"])]
 
 
 class _Flow:
@@ -29,7 +30,7 @@ class _Flow:
         self.defs = [_registers(inst.get_defs()) for inst in insts]
         self.groups = {}
         self.values = {}
-        syncs, calls, stubs = {}, {}, set()
+        syncs, calls, stubs = {}, {}, {}
         for i, inst in enumerate(insts):
             op = inst.opcodes[0]
             _require(not _unknown_control_target(inst) and op not in ("SSY", "PRET", "BREAK", "BMOV"))
@@ -46,13 +47,20 @@ class _Flow:
                 # its register clobber at this call, avoiding spurious edges
                 # between separate callers of the same cold routine.
                 dst = self.target(i)
-                trap = _match(_TRAP, insts, dst, self.pc)
-                _require(inst.opcodes == ["CALL", "REL", "NOINC"] and not inst.pflag and trap)
+                _require(inst.opcodes == ["CALL", "REL", "NOINC"] and not inst.pflag)
+                for pattern in _TRAPS:
+                    trap = _match(pattern, insts, dst, self.pc)
+                    if trap:
+                        break
+                else:
+                    raise _Unproven
                 regs = trap[2]
                 _require(int(regs["R3"][1:]) == int(regs["R2"][1:]) + 1)
                 self.defs[i].add(regs["R3"])
-                calls[i] = regs["R2"]
-                stubs.add(dst)
+                if "R4" in regs:
+                    self.defs[i].add(regs["R2"])
+                calls[i] = regs.get("R4", regs["R2"])
+                stubs[dst] = dst + len(pattern) - 1
             if inst.is_branch():
                 self.pred[self.target(i)].add(i)
             terminal = (inst.is_return() or (inst.is_exit() and not inst.operands) or
@@ -60,9 +68,9 @@ class _Flow:
             if i + 1 < len(insts) and (not terminal or inst.pflag):
                 self.pred[i + 1].add(i)
         _require(not syncs)
-        _require({i for i, inst in enumerate(insts) if inst.is_return()} == {dst + 2 for dst in stubs})
-        for dst in stubs:
-            _require(not self.pred[dst] and self.pred[dst + 1] == {dst} and self.pred[dst + 2] == {dst + 1})
+        _require({i for i, inst in enumerate(insts) if inst.is_return()} == set(stubs.values()))
+        for dst, end in stubs.items():
+            _require(not self.pred[dst] and all(self.pred[i] == {i - 1} for i in range(dst + 1, end + 1)))
         for i, reg in calls.items():
             _require(i + 1 < len(insts) and self.value(i, reg) == int(insts[i + 1].id, 16))
 
@@ -172,6 +180,11 @@ def _protocols():
         allocs.append((guarded, _compile(core)))
         if not guarded:
             allocs.append((guarded, _compile([core[0], "NOP", *core[1:]])))
+            # ptxas can give the first find and retry separate write barriers.
+            split = core.copy()
+            barrier = "DEPBAR.LE SB0, 0x36"
+            split[split.index(barrier)] = "DEPBAR.LE SB1, 0x36"
+            allocs.append((guarded, _compile(split)))
         # The compiler schedules the publication-slot and mask loads among
         # independent instructions. Prove those reaching values at the first
         # ownership-map load; match the checks and release mask from there.
@@ -179,7 +192,17 @@ def _protocols():
         start = next(i for i, line in enumerate(lines)
                      if line.startswith(("LDS R5, [UR9]", "LDS R3, [UR9+0x14]")))
         end = lines.index("UTCATOMSWS.AND URZ, UR4")
-        frees.append((guarded, form in ("unit", "129_unit_gpr"), _compile(lines[start:end + 1])))
+        release = lines[start:end + 1]
+        single_unit = form in ("unit", "129_unit_gpr")
+        frees.append((guarded, single_unit, "R0", _compile(release)))
+        if form == "129_unit_gpr":
+            # An ordinary register addresses the map. The incoming handle's
+            # register is recycled as the low-half check after its last use.
+            gpr = {"LDS R5, [UR9]": "LDS R5, [R9]",
+                   "LOP3.LUT R0, R0, 0xffff, RZ, 0xc0, !PT": "LOP3.LUT R0, R8, 0xffff, RZ, 0xc0, !PT",
+                   "LOP3.LUT R3, R0, 0xffff, R5, 0x80, !PT": "LOP3.LUT R8, R0, 0xffff, R5, 0x80, !PT",
+                   "ISETP.NE.AND P0, PT, R3, R2, PT": "ISETP.NE.AND P0, PT, R8, R2, PT"}
+            frees.append((True, True, "R8", _compile([gpr.get(line, line) for line in release])))
     return allocs, frees
 
 
@@ -211,6 +234,10 @@ def _allocation(flow, first, retry, guarded_bytes, static_bytes):
     else:
         raise _Unproven
     elect, regs = match
+    if "SB1" in regs:
+        for i, name in ((first, "SB1"), (retry, "SB0")):
+            control = insts[i].ctl_code
+            _require(control and control.WrtB == int(regs[name][2:]))
     found = flow.pc[regs["@found"]]
     join = flow.pc[regs["@sync" if guarded else "@join"]]
     units = regs.get("UNITS", 1)
@@ -287,7 +314,7 @@ def _allocation(flow, first, retry, guarded_bytes, static_bytes):
 
 def _release(flow, free, guarded):
     insts = flow.insts
-    for form_guarded, single_unit, pattern in _protocols()[1]:
+    for form_guarded, single_unit, handle_reg, pattern in _protocols()[1]:
         if form_guarded == guarded:
             match = _at_atom(pattern, insts, free, flow.pc)
             if match:
@@ -301,9 +328,9 @@ def _release(flow, free, guarded):
         _require(target is not None and target > free and target + 1 < len(insts) and
                  insts[target].opcodes == ["MOV"] and insts[target + 1].is_call())
     _require(flow.address(start, insts[start].operands[1]) == (0x50 if guarded else 0x54))
-    # R0 in these templates starts as the handle read from shared memory.
+    # The incoming handle comes from the same ranked shared slot as the store.
     # The release uses its low 16 bits to compute the freed group.
-    loaded = flow.value(start, regs["R0"])
+    loaded = flow.value(start, regs[handle_reg])
     _require(isinstance(loaded, tuple) and loaded[0] == "handle")
     mask = flow.value(start, regs["R3" if guarded else "R5"])
     _require(mask in (1, 3, 15, 255, 65535))
