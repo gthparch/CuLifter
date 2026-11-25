@@ -2118,7 +2118,7 @@ class Lifter:
     def lift_warpsync(self, Inst, IRBuilder, IRRegs, block_map=None, _get_val=None, **kwargs):
         pass
 
-    @lift_for("NOP", "YIELD", "ERRBAR", "LDGDEPBAR", "ENDCOLLECTIVE", "CGAERRBAR",
+    @lift_for("NOP", "YIELD", "ERRBAR", "ENDCOLLECTIVE", "CGAERRBAR",
               "UTMACCTL", "UTMACMDFLUSH", "UTMAPF", "CCTL")
     def lift_nop(self, Inst, IRBuilder, IRRegs, block_map=None, _get_val=None, **kwargs):
         pass
@@ -3789,6 +3789,10 @@ class Lifter:
             accum = IRBuilder.add(accum, prod, f"idp_acc{i}")
 
         self._set_val(IRBuilder, IRRegs, defs[0], accum)
+
+    @lift_for("LDGDEPBAR")
+    def lift_copy_commit(self, Inst, IRBuilder, IRRegs, block_map=None, **kwargs):
+        pass
 
     @lift_for("DEPBAR")
     def lift_depbar(self, Inst, IRBuilder, IRRegs, block_map=None, _get_val=None, **kwargs):

@@ -4,6 +4,7 @@ from functools import partial
 
 from llvmlite import binding, ir
 
+from transform.async_copy_groups import DRAIN_EACH_COPY, copy_group_boards
 from transform.build_cfg import BuildCFG
 from transform.handle_call import HandleCall
 from transform.resolve_indirect_call import ResolveIndirectCall
@@ -119,12 +120,13 @@ class NVVMLifter(Lifter):
                     inst.operands.extend([inst.pflag, inst.operands[0].clone()])
                     inst.pflag = None
         CrossFuncInline().apply(module)
+        self._copy_group_boards = copy_group_boards(module)
         if module.isa in ("sm_100", "sm_100a"):
             for func in module.functions:
                 mark_full_tmem_alloc(func)
 
     def get_transform_passes(self):
-        gpu_collectives = ("UCGABAR_ARV", "UCGABAR_WAIT", "HGMMA", "WGMMA", "QGMMA", "IGMMA")
+        gpu_collectives = ("LDGDEPBAR", "UCGABAR_ARV", "UCGABAR_WAIT", "HGMMA", "WGMMA", "QGMMA", "IGMMA")
         return [
             BuildCFG(),
             # Restore warp-synchronous semantics broken by PBRA branch-splitting
@@ -1416,6 +1418,7 @@ class NVVMLifter(Lifter):
             )
 
         kernel_entry = not self.arg_map or func.name in self.arg_map
+        self._copy_group_board = self._copy_group_boards.get(func.name)
         self._native_wgmma_board = self._single_wgmma_board(func) if kernel_entry else None
         if kernel_entry:
             # SASS-only mode (no ELF -> no KPARAM map): the function takes no
@@ -4613,8 +4616,8 @@ class NVVMLifter(Lifter):
         predicate is the SOURCE-read guard: when it evaluates FALSE the copy
         ZERO-FILLS the destination instead of reading global — lower it as the
         cp.async src-size operand (pred ? size : 0). Completion is tracked by
-        the kernel's own ARRIVES.LDGSTSBAR (-> cp.async.mbarrier.arrive), so no
-        commit/wait here.
+        ARRIVES.LDGSTSBAR or a commit and wait pair on a dedicated scoreboard.
+        Ambiguous copy-group schedules use a synchronous PTX copy.
         """
         uses = Inst.get_uses()
         mem_ops = [op for op in uses if op.is_mem_addr]
@@ -4653,6 +4656,27 @@ class NVVMLifter(Lifter):
                 f"cp.async.{variant}.shared.global [$0], [$1], {size};",
                 "l,l,~{memory}", side_effect=True)
             IRBuilder.call(asm, [smem_ptr, gbl], "")
+
+        if self._copy_group_board == DRAIN_EACH_COPY:
+            self._emit_copy_group(IRBuilder, "cp.async.commit_group;")
+            self._emit_copy_group(IRBuilder, "cp.async.wait_group 0;")
+
+    @staticmethod
+    def _emit_copy_group(builder, operation):
+        asm = ir.InlineAsm(ir.FunctionType(ir.VoidType(), []), operation, "~{memory}", side_effect=True)
+        builder.call(asm, [], attrs=("convergent",))
+
+    @lift_for("LDGDEPBAR")
+    def lift_copy_commit(self, Inst, IRBuilder, IRRegs, block_map=None, **kwargs):
+        if self._copy_group_board is not None and self._copy_group_board >= 0:
+            self._emit_copy_group(IRBuilder, "cp.async.commit_group;")
+
+    @lift_for("DEPBAR")
+    def lift_depbar(self, Inst, IRBuilder, IRRegs, block_map=None, **kwargs):
+        board = self._copy_group_board
+        if (board is not None and board >= 0 and Inst.opcodes == ["DEPBAR", "LE"]
+                and Inst.operands[0].name.upper() == f"SB{board}"):
+            self._emit_copy_group(IRBuilder, f"cp.async.wait_group {Inst.operands[1].immediate_value};")
 
     @lift_for("ARRIVES")
     def lift_arrives(self, Inst, IRBuilder, IRRegs, block_map=None, _get_val=None, **kwargs):
