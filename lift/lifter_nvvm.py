@@ -126,7 +126,7 @@ class NVVMLifter(Lifter):
                 mark_full_tmem_alloc(func)
 
     def get_transform_passes(self):
-        gpu_collectives = ("LDGDEPBAR", "UCGABAR_ARV", "UCGABAR_WAIT", "HGMMA", "WGMMA", "QGMMA", "IGMMA")
+        gpu_collectives = ("UTMACCTL", "CCTL", "PREEXIT", "LDGDEPBAR", "UCGABAR_ARV", "UCGABAR_WAIT", "HGMMA", "WGMMA", "QGMMA", "IGMMA")
         return [
             BuildCFG(),
             # Restore warp-synchronous semantics broken by PBRA branch-splitting
@@ -2673,13 +2673,13 @@ class NVVMLifter(Lifter):
         asm_str = (f"ldmatrix.sync.aligned.m8n8.x{count}{t}.shared.b16 "
                    f"{regs}, [${count}];")
         cons = ",".join(["=r"] * count) + ",l,~{memory}"
-        ret_ty = self.ir.LiteralStructType([i32] * count)
+        ret_ty = i32 if count == 1 else self.ir.LiteralStructType([i32] * count)
         fn_ty = self.ir.FunctionType(ret_ty, [i64])
         asm = self.ir.InlineAsm(fn_ty, asm_str, cons, side_effect=True)
         res = IRBuilder.call(asm, [addr64], "ldsm")
 
         if count == 1:
-            val = IRBuilder.extract_value(res, 0, "ldsm_w0")
+            val = res
         else:
             total_ty = self.ir.IntType(count * 32)
             val = self.ir.Constant(total_ty, 0)
@@ -4765,12 +4765,21 @@ class NVVMLifter(Lifter):
         asm = self.ir.InlineAsm(fn_ty, asm_str, cons, side_effect=True)
         IRBuilder.call(asm, [desc_v, smem_ptr] + coords, "")
 
-    @lift_for("UTMACCTL")
+    @lift_for("UTMACCTL", "CCTL")
     def lift_utmacctl(self, Inst, IRBuilder, IRRegs, block_map=None, _get_val=None, **kwargs):
-        """UTMACCTL.PF [URd] — tensormap prefetch hint. Safe NOP (prefetch is
-        a performance hint; prefetch.tensormap needs the same pointer plumbing
-        as UTMALDG and adds nothing to correctness)."""
-        pass
+        prefetch = {("UTMACCTL", "PF"): "prefetch.tensormap",
+                    ("CCTL", "E", "PF1"): "prefetch.global.L1",
+                    ("CCTL", "E", "PF2"): "prefetch.global.L2"}.get(tuple(Inst.opcodes))
+        if prefetch is None:
+            return  # Other cache management hints use the existing no-op.
+        uses = Inst.get_uses()
+        if len(uses) != 1 or not uses[0].is_mem_addr:
+            raise UnsupportedInstructionException(f"invalid prefetch address: {Inst.opcodes}")
+        i64 = self.ir.IntType(64)
+        address = self._insert_type_cast_if_needed(IRBuilder, _get_val(uses[0], "pref_addr"), i64, "pref_addr64")
+        asm = self.ir.InlineAsm(self.ir.FunctionType(self.ir.VoidType(), [i64]),
+                                prefetch + " [$0];", "l,~{memory}", side_effect=True)
+        IRBuilder.call(asm, [address])
 
     @lift_for("UBLKCP")
     def lift_ublkcp(self, Inst, IRBuilder, IRRegs, block_map=None, _get_val=None, **kwargs):
@@ -4896,14 +4905,21 @@ class NVVMLifter(Lifter):
                 self._set_val(IRBuilder, IRRegs, d, one)
                 break
 
+    @lift_for("PREEXIT")
+    def lift_preexit(self, Inst, IRBuilder, IRRegs, block_map=None, _get_val=None, **kwargs):
+        """Hopper dependent-grid trigger. Execution continues after the hint."""
+        asm = self.ir.InlineAsm(self.ir.FunctionType(self.ir.VoidType(), []),
+                                "griddepcontrol.launch_dependents;", "~{memory}", side_effect=True)
+        IRBuilder.call(asm, [], "")
+
     @lift_for("ACQBULK")
     def lift_acqbulk(self, Inst, IRBuilder, IRRegs, block_map=None, _get_val=None, **kwargs):
-        """ACQBULK — acquire fence for prior bulk-async writes; map to
-        cp.async.bulk.wait_group 0 (conservative: all groups drained)."""
+        """Acquire the predecessor grid's release. SM90 ptxas emits ACQBULK for
+        griddepcontrol.wait. Preserve the existing drain for lifted bulk stores
+        whose synthetic PTX commit groups may still be open."""
         void_ty = self.ir.FunctionType(self.ir.VoidType(), [])
-        asm = self.ir.InlineAsm(void_ty, "cp.async.bulk.wait_group 0;", "~{memory}",
-                                side_effect=True)
-        IRBuilder.call(asm, [], "")
+        for op in ("griddepcontrol.wait;", "cp.async.bulk.wait_group 0;"):
+            IRBuilder.call(self.ir.InlineAsm(void_ty, op, "~{memory}", side_effect=True), [], "")
 
     @lift_for("ENDCOLLECTIVE")
     def lift_endcollective(self, Inst, IRBuilder, IRRegs, block_map=None, _get_val=None, **kwargs):

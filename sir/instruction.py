@@ -168,6 +168,10 @@ class Instruction:
                or self.opcodes == ["UTCATOMSWS", "2CTA", "FIND_AND_SET", "ALIGN"]):
             self.use_op_start_idx = 2
 
+        # Prefetch consumes its address without defining a destination.
+        elif self.opcodes == ["UTMACCTL", "PF"] or self.opcodes in (["CCTL", "E", "PF1"], ["CCTL", "E", "PF2"]):
+            self.use_op_start_idx = 0
+
         # Store and Branch have no def op (UBLKCP: TMA bulk copy writes
         # only memory — its dst-address chain must be traced as a USE so
         # DCE keeps it live, same as RED/REDG)
@@ -537,6 +541,12 @@ class Instruction:
                 barrier = f"R{int(dst.reg[1:]) + 1}"
                 dst.suffix = None
                 self.operands.append(Operand.from_reg(barrier, barrier))
+
+        # The unsuffixed PF address uses a full GPR/UR pair on SM90.
+        elif (self.opcodes == ["UTMACCTL", "PF"] or
+              self.opcodes in (["CCTL", "E", "PF1"], ["CCTL", "E", "PF2"])):
+            if len(self.operands) == 1 and self.operands[0].is_mem_addr:
+                self.operands[0] = Operand.create_reg_pair(self.operands[0])
 
         # UBLKCP.S.G [UR6], [UR4], UR10 ;  (cp.async.bulk global→shared)
         # operand[0] = base of a {dst, mbar} TUPLE — like UTMALDG, the smem
