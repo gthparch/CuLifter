@@ -19,12 +19,15 @@ _REGISTER = re.compile(r"(U?[RP])\d+")
 _TOKEN = re.compile(r"@[a-z_][a-z_0-9]*|\w+|[^\w\s]")
 
 
+_HALF_MASKS = {"5.9604644775390625e-08": "0x1", "8.94069671630859375e-07": "0xf"}
+
+
 def _tokens(line):
-    # ptxas also materializes the 32-bit ownership literal one with an
-    # HFMA2: the two binary16 addends are +0 and the smallest subnormal.
-    half_one = re.fullmatch(r"HFMA2\s+(R\d+),\s*-RZ,\s*RZ,\s*0,\s*5\.9604644775390625e-08", line)
-    if half_one:
-        line = f"IMAD.MOV.U32 {half_one[1]}, RZ, RZ, 0x1"
+    # A packed HFMA2 with zero product can load a literal ownership mask:
+    # these exact half subnormals have bit patterns 1 and 15.
+    packed = re.fullmatch(r"HFMA2\s+(R\d+),\s*-RZ,\s*RZ,\s*0,\s*([\d.e-]+)", line)
+    if packed and packed[2] in _HALF_MASKS:
+        line = f"IMAD.MOV.U32 {packed[1]}, RZ, RZ, {_HALF_MASKS[packed[2]]}"
     all_ones = re.fullmatch(r"MOV\s+(R\d+),\s*0xffffffff", line)
     if all_ones:
         line = f"IMAD.MOV.U32 {all_ones[1]}, RZ, RZ, -0x1"
@@ -301,7 +304,8 @@ def _paired_release(insts, join, by_pc, bindings, dst, columns):
 
 @lru_cache(maxsize=1)
 def _ranked_patterns():
-    return tuple(_compile(_read_lines(name)) for name in ("ranked_multi", "ranked_free"))
+    return ([_compile(_read_lines(name)) for name in ("ranked_multi", "ranked_recycled")],
+            _compile(_read_lines("ranked_free")))
 
 
 def _ranked_edges(insts, by_pc):
@@ -394,15 +398,20 @@ def _recover_ranked_pair(insts, by_pc):
     # Full CUDA 13 kernels may hoist the CTA-ranked base and use the uniform
     # parity test. This release validates the run and exits without issuing
     # a separate relinquish_alloc_permit.
-    alloc_pat, free_pat = _ranked_patterns()
+    alloc_patterns, free_pat = _ranked_patterns()
     sites = [i for i, inst in enumerate(insts) if inst.opcodes[0] == "UTCATOMSWS"]
     if len(sites) != 3:
         return
-    start = sites[0] - next(i for i, (line, _) in enumerate(alloc_pat) if line.startswith("UTCATOMSWS"))
+    for pattern in alloc_patterns:
+        start = sites[0] - next(i for i, (line, _) in enumerate(pattern) if line.startswith("UTCATOMSWS"))
+        alloc = _match(pattern, insts, start, by_pc)
+        if alloc:
+            break
+    else:
+        return
     free = sites[2] - next(i for i, (line, _) in enumerate(free_pat) if line.startswith("UTCATOMSWS"))
-    alloc = _match(alloc_pat, insts, start, by_pc)
     release = _match(free_pat, insts, free, by_pc)
-    if not alloc or not release:
+    if not release:
         return
     allocated, _, regs = alloc
     released, keep, free_regs = release
