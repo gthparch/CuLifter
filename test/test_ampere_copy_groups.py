@@ -100,3 +100,14 @@ def test_copy_groups_with_scheduler_variants(case):
     if case == "other_wait":
         expected = [COPY, COMMIT, COPY, COMMIT, WAIT0]
     assert protocol(ir) == expected
+
+@pytest.mark.parametrize("guard,zero", [("PT", False), ("!PT", True)])
+def test_ldgsts_constant_source_predicate(guard, zero):
+    fixture = TESTS / "sm90_synth/ldgsts_barrier"
+    sass = (fixture / "kernel.sass").read_text()
+    sass, n = re.subn(r"(LDGSTS\.E \[R9\], desc\[UR6\]\[R2\.64\])", r"\1, " + guard, sass)
+    assert n == 1
+    calls = [s for s in str(lift(sass, fixture / "kernel.cubin")).splitlines() if "cp.async.ca.shared.global" in s]
+    assert len(calls) == 2
+    assert ("4, $2;" in calls[0] and "i32 0)" in calls[0]) == zero
+    assert "4;" in calls[1]

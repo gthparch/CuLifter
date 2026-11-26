@@ -4645,13 +4645,15 @@ class NVVMLifter(Lifter):
 
         # Source-read guard: a trailing predicate USE (e.g. `!P2`). The lifted
         # value is the already-negated boolean; src-size = pred ? size : 0.
-        pred_ops = [op for op in uses if getattr(op, "is_predicate_reg", False)
-                    and not getattr(op, "is_pt", False)]
+        guard = uses[-1]
         variant = "cg" if size == 16 else "ca"
-        if pred_ops:
-            pv = _get_val(pred_ops[-1], "cpa_zfill")
-            src_sz = IRBuilder.select(
-                pv, self.ir.Constant(i32, size), self.ir.Constant(i32, 0), "cpa_srcsz")
+        if guard.is_predicate_reg or (guard.is_pt and guard.is_not_reg):
+            # ptxas uses two predicated copies for the last tile of an Ampere
+            # pipeline. The copy with a trailing !PT always zero-fills.
+            src_sz = self.ir.Constant(i32, 0)
+            if guard.is_predicate_reg:
+                pv = _get_val(guard, "cpa_zfill")
+                src_sz = IRBuilder.select(pv, self.ir.Constant(i32, size), src_sz, "cpa_srcsz")
             asm = self.ir.InlineAsm(
                 self.ir.FunctionType(self.ir.VoidType(), [i64, i64, i32]),
                 f"cp.async.{variant}.shared.global [$0], [$1], {size}, $2;",
