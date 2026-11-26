@@ -142,3 +142,34 @@ def test_shared_slot_reused_after_release(change):
     frees = [i for i in func.instructions if i.opcodes[-1] == "ALIGNED_RELEASE"]
     assert [i.operands[1].immediate_value for i in allocations] == ([] if change else [32, 64])
     assert [i.operands[-1].immediate_value for i in frees] == ([] if change else [32, 64])
+
+
+@pytest.mark.parametrize("change", [
+    None,
+    ("LDC R9, c[0x0][0x388]", "LDC R9, c[0x0][0x38c]"),  # release size differs
+    ("SHF.R.S32.HI R0, RZ, 0x5, R0", "SHF.R.S32.HI R0, RZ, 0x6, R0"),
+    ("LDS R0, [UR4]", "LDS R0, [UR4+0x4]"),
+    ("@P0 BRA 0x530", "@!P0 BRA 0x530"),
+])
+def test_dynamic_size_matches_parameter_and_ownership_masks(change):
+    source = (Path(__file__).parent / "sm100_optest" / "column_param_size_13.sass").read_text()
+    if change:
+        before, after = change
+        assert source.count(before) == 1
+        source = source.replace(before, after)
+    func, = Module("runtime_size", SaSSParser(source, None)).functions
+    recover_single_aligned(func, static_bytes=0x404)
+    ops = [inst for inst in func.instructions if inst.opcodes[-1] in ("TMEMALLOC1", "ALIGNED_RELEASE")]
+    assert [inst.opcodes[-1] for inst in ops] == ([] if change else ["TMEMALLOC1", "ALIGNED_RELEASE"])
+    assert all(inst.operands[-1].is_const_mem and inst.operands[-1].offset == 0x388 for inst in ops)
+
+
+@pytest.mark.parametrize("version,original,replacement,recognized", [
+    (13, "IMAD.MOV.U32 R5, RZ, RZ, 0x3", "HFMA2 R5, -RZ, RZ, 0, 1.78813934326171875e-07", True),
+    (13, "IMAD.MOV.U32 R5, RZ, RZ, 0x3", "HFMA2 R5, -RZ, RZ, 0, 5.9604644775390625e-08", False),
+    (12, "VIADD R4, R0.reuse, 0x10", "IADD3 R4, PT, PT, R0, 0x10, RZ", True),
+    (12, "VIADD R4, R0.reuse, 0x10", "IADD3 R4, PT, PT, R0, 0x8, RZ", False),
+])
+def test_ownership_mask_materializations(version, original, replacement, recognized):
+    insts, _ = recover(version, [(original, replacement)])
+    assert any(i.opcodes == ["TMEMALLOC1"] for i in insts) == recognized

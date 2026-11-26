@@ -2387,15 +2387,21 @@ class NVVMLifter(Lifter):
             return
         if Inst.opcodes[-1] == "ALIGNED_RELEASE":
             keep = self._insert_type_cast_if_needed(IRBuilder, _get_val(Inst.get_uses()[0], "keep"), i32, "keep32")
-            columns = Inst.operands[-1].immediate_value
+            size = Inst.operands[-1]
             bits = IRBuilder.not_(keep)
             # The matched release checked both ownership bitmaps. Its complement
             # is a contiguous run; its first set bit gives the 32-column group.
             count = IRBuilder.cttz(bits, self.ir.Constant(self.ir.IntType(1), 0))
-            asm = self.ir.InlineAsm(self.ir.FunctionType(self.ir.VoidType(), [i32]),
-                                    f"tcgen05.dealloc.cta_group::1.sync.aligned.b32 $0, {columns};",
-                                    "r,~{memory}", side_effect=True)
-            IRBuilder.call(asm, [IRBuilder.shl(count, self.ir.Constant(i32, 5))], attrs=("convergent",))
+            args = [IRBuilder.shl(count, self.ir.Constant(i32, 5))]
+            if size.is_immediate:
+                size_text = str(size.immediate_value)
+            else:
+                args.append(self._insert_type_cast_if_needed(IRBuilder, _get_val(size, "release_columns"), i32, "columns"))
+                size_text = "$1"
+            asm = self.ir.InlineAsm(self.ir.FunctionType(self.ir.VoidType(), [i32] * len(args)),
+                                    f"tcgen05.dealloc.cta_group::1.sync.aligned.b32 $0, {size_text};",
+                                    ",".join(["r"] * len(args) + ["~{memory}"]), side_effect=True)
+            IRBuilder.call(asm, args, attrs=("convergent",))
             return
         if Inst.opcodes == ["UTCATOMSWS", "FIND_AND_SET", "FULL_TMEM"]:
             units = _get_val(Inst.get_uses()[0], "tmem_units")

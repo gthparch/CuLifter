@@ -1,6 +1,7 @@
 """Match multiple interleaved CTA-group-1 allocation lifetimes before SSA."""
 from dataclasses import dataclass
 from functools import lru_cache
+from pathlib import Path
 
 from sir.instruction import Instruction
 from sir.operand import Operand
@@ -18,6 +19,17 @@ def _require(condition):
 
 _TRAPS = [_compile(["BPT.TRAP 0x1", *copy_pc, "IMAD.MOV.U32 R3, RZ, RZ, 0x0", "RET.REL.NODEC R2 0x0"])
           for copy_pc in ([], ["IMAD.MOV.U32 R2, RZ, RZ, R4"])]
+
+
+@dataclass(frozen=True)
+class _ColumnParameter:
+    offset: int
+
+
+def _column_operand(columns):
+    if isinstance(columns, _ColumnParameter):
+        return Operand.parse(f"c[0x0][{columns.offset:#x}]")
+    return Operand.from_immediate(str(columns), columns)
 
 
 class _Flow:
@@ -187,6 +199,22 @@ class _Flow:
                 operands[1].name == operands[4].name == "PT" and arg(2) == "thread-x" and
                 arg(3) == (31 if opcode.startswith("ISETP.GT.") else 32)):
             return "outside-first-warp"
+        # ptxas also materializes integer ownership masks as FP16 subnormals.
+        if (opcode == "HFMA2" and len(operands) == 5 and operands[1].name == "-RZ" and
+                operands[2].name == "RZ" and operands[3].is_immediate and operands[4].is_immediate and
+                operands[3].immediate_value == 0 and 0 < operands[4].immediate_value < 2**-14):
+            return Operand.pack_half2_from_immediates(operands[4].immediate_value, operands[3].immediate_value)
+        if opcode == "LDC" and len(operands) == 2:
+            op = operands[1]
+            if op.is_const_mem and op.const_mem_bank == 0 and not op.reg and not op.index_reg:
+                return _ColumnParameter(op.offset)
+        if opcode == "SHF.R.S32.HI" and len(operands) == 4 and operands[1].name == "RZ" and arg(2) == 5:
+            return ("units", arg(3))
+        if opcode == "LOP3.LUT" and len(operands) == 6 and operands[3].name == "RZ" and operands[5].name == "!PT":
+            if operands[1].name == "RZ" and arg(4) == 0x33:
+                return ("not", arg(2))
+            if operands[2].is_immediate and arg(2) == 0xffff and arg(4) == 0xc0:
+                return ("low16", arg(1))
         if opcode in ("MOV", "UMOV") and len(operands) == 2:
             return arg(1)
         if (opcode in ("IMAD.MOV.U32", "IMAD.U32") and len(operands) == 4 and
@@ -200,6 +228,9 @@ class _Flow:
             return ("handle", self.address(i, operands[1], active), i)
         if opcode == "LDS.U8" and len(operands) == 2:
             return ("byte", self.address(i, operands[1], active))
+        if (opcode == "IADD3" and len(operands) == 6 and operands[1].name == operands[2].name == "PT"
+                and operands[5].name == "RZ"):
+            return ("add", arg(3), arg(4))
         if opcode == "VIADD" and len(operands) == 3:
             return ("add", arg(1), arg(2))
         if opcode == "SHF.L.U32" and len(operands) == 4 and operands[3].name == "RZ":
@@ -266,6 +297,11 @@ def _protocols():
                    "LOP3.LUT R3, R0, 0xffff, R5, 0x80, !PT": "LOP3.LUT R8, R0, 0xffff, R5, 0x80, !PT",
                    "ISETP.NE.AND P0, PT, R3, R2, PT": "ISETP.NE.AND P0, PT, R8, R2, PT"}
             frees.append((True, True, "R8", _compile([gpr.get(line, line) for line in release])))
+    directory = Path(__file__).with_name("patterns")
+    dynamic_alloc = (directory / "tmem_single_param_alloc.sass").read_text().splitlines()
+    allocs.append((False, _compile(dynamic_alloc)))
+    dynamic_free = (directory / "tmem_single_param_free.sass").read_text().splitlines()
+    frees.append((False, False, None, _compile(dynamic_free)))
     return allocs, frees
 
 
@@ -281,7 +317,7 @@ def _at_atom(pattern, insts, atom, by_pc):
 class _Allocation:
     guarded: bool
     slot: int
-    columns: int
+    columns: int | _ColumnParameter
     first: int
     retry: int
     elect: int
@@ -331,9 +367,17 @@ def _allocation(flow, first, retry, guarded_bytes, static_bytes):
             _require(control and control.WrtB == int(regs[name][2:]))
     found = flow.pc[regs["@found"]]
     join = flow.pc[regs["@sync" if guarded else "@join"]]
-    units = regs.get("UNITS", 1)
-    mask = (1 << units) - 1 if units in (1, 2, 4, 8, 16) else None
-    _require(mask is not None and regs.get("MASK", 1) == mask and first < retry < found < join)
+    if "NCOLS" in regs:
+        columns = _ColumnParameter(regs["NCOLS"])
+        _require(columns.offset % 4 == 0)
+        mask = ("not", ("shl", -1, ("units", columns)))
+    else:
+        units = regs.get("UNITS", 1)
+        _require(units in (1, 2, 4, 8, 16))
+        columns = 32 * units
+        mask = (1 << units) - 1
+        _require(regs.get("MASK", 1) == mask)
+    _require(first < retry < found < join)
     _require(insts[join].opcodes == ["WARPSYNC", "ALL"] and not insts[join].pflag)
     _require(elect > 0)
     start = elect - 1
@@ -349,7 +393,7 @@ def _allocation(flow, first, retry, guarded_bytes, static_bytes):
         # it and the branch ptxas only computes addresses and tests the byte.
         start -= 1
         while start >= 0 and ".".join(insts[start].opcodes) in (
-                "NOP", "MOV", "LEA", "S2R", "LDS.U8", "ISETP.NE.AND"):
+                "NOP", "MOV", "UMOV", "LEA", "ULEA", "S2R", "LDS.U8", "ISETP.NE.AND"):
             _require(not insts[start].pflag)
             start -= 1
     else:
@@ -383,7 +427,7 @@ def _allocation(flow, first, retry, guarded_bytes, static_bytes):
             _require(dest.name == "RZ" and src.name == src.reg)
             bitmaps.append((flow.address(i, addr), flow.value(i, src.reg)))
         else:
-            _require(".".join(inst.opcodes) in ("VIADD", "SHF.L.U32", "IMAD.SHL.U32", "MOV", "LEA", "LOP3.LUT"))
+            _require(".".join(inst.opcodes) in ("VIADD", "IADD3", "SHF.L.U32", "IMAD.SHL.U32", "MOV", "UMOV", "LEA", "ULEA", "LOP3.LUT"))
     run = ("shl", mask, group)
     if guarded:
         expected = [(0x50, ("or", ("shl", 1, ("add", group, 16)), run))]
@@ -407,7 +451,7 @@ def _allocation(flow, first, retry, guarded_bytes, static_bytes):
             else:
                 _require(".".join(inst.opcodes) in ("LEA", "MOV", "IMAD.MOV.U32"))
         _require(sentinels == [slot])
-    return _Allocation(guarded, slot, 32 * units, first, retry, elect, join)
+    return _Allocation(guarded, slot, columns, first, retry, elect, join)
 
 
 def _release(flow, free, guarded):
@@ -428,6 +472,18 @@ def _release(flow, free, guarded):
     _require(flow.address(start, insts[start].operands[1]) == (0x50 if guarded else 0x54))
     # The incoming handle comes from the same ranked shared slot as the store.
     # The release uses its low 16 bits to compute the freed group.
+    if handle_reg is None:
+        # The dynamic release template checks both mask values and both trap
+        # branches. Its incoming count must come from the same parameter as
+        # allocation, and its handle from that allocation's published slot.
+        truncated = flow.value(start, regs["R0"])
+        units = flow.value(start, regs["R9"])
+        _require(isinstance(truncated, tuple) and truncated[0] == "low16")
+        loaded = truncated[1]
+        _require(isinstance(loaded, tuple) and loaded[0] == "handle")
+        _require(isinstance(units, tuple) and units[0] == "units" and isinstance(units[1], _ColumnParameter))
+        _require(flow.value(start, regs["R4"]) == -1)
+        return loaded[1], units[1], loaded[2]
     loaded = flow.value(start, regs[handle_reg])
     _require(isinstance(loaded, tuple) and loaded[0] == "handle")
     mask = flow.value(start, regs["R3" if guarded else "R5"])
@@ -477,7 +533,7 @@ def recover_lifetimes(insts, sites, guarded_bytes, static_bytes):
     # reverse program order so insertion does not invalidate instruction indices.
     for free, _, columns, _ in releases:
         insts[free].opcodes.append("ALIGNED_RELEASE")
-        insts[free].operands.append(Operand.from_immediate(str(columns), columns))
+        insts[free].operands.append(_column_operand(columns))
     for alloc in reversed(allocs):
         address = Operand.from_immediate(hex(alloc.slot), alloc.slot)
         for i in (alloc.first, alloc.retry):
@@ -485,6 +541,6 @@ def recover_lifetimes(insts, sites, guarded_bytes, static_bytes):
             insts[i].operands[2] = address.clone()
         pc = insts[alloc.elect].id
         insts[alloc.elect].id = f"{int(pc, 16) + 1:04x}"
-        columns = Operand.from_immediate(str(alloc.columns), alloc.columns)
+        columns = _column_operand(alloc.columns)
         insts.insert(alloc.elect, Instruction(pc, ["TMEMALLOC1"], [address, columns]))
     return guarded
