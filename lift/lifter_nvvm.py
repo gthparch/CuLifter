@@ -2439,7 +2439,14 @@ class NVVMLifter(Lifter):
         mods = [m.upper() for m in Inst.opcodes[1:]]
         pair = "2CTA" in mods
         fields = [m for m in mods if m != "2CTA"]
+        encoding = {"U6X16P32": ".b8x16.b6x16_p32", "U4X16P64": ".b8x16.b4x16_p64"}
+        suffix = encoding.get(fields[-1], "") if fields else ""
+        if suffix:
+            fields.pop()
         shape = {("T", "S"): "128x256b",
+                 ("T", "S", "4DP256BIT"): "4x256b",
+                 ("T", "S", "2X64DP128BIT_LW01_LW23"): "64x128b.warpx2::01_23",
+                 ("T", "S", "2X64DP128BIT_LW02_LW13"): "64x128b.warpx2::02_13",
                  ("T", "S", "128DP128BIT"): "128x128b",
                  ("T", "S", "4X32DP128BIT"): "32x128b.warpx4"}.get(tuple(fields))
         if shape is None:
@@ -2450,7 +2457,7 @@ class NVVMLifter(Lifter):
         word = self.ir.IntType(32)
         dest = self._insert_type_cast_if_needed(IRBuilder, _get_val(dest, "copy_dst"), word, "column")
         desc = self._tcgen_desc(IRBuilder, _get_val(src, "copy_desc"))
-        body = self._elect_one_wrap(f"tcgen05.cp.cta_group::{2 if pair else 1}.{shape} [$0], $1")
+        body = self._elect_one_wrap(f"tcgen05.cp.cta_group::{2 if pair else 1}.{shape}{suffix} [$0], $1")
         asm = self.ir.InlineAsm(self.ir.FunctionType(self.ir.VoidType(), [word, desc.type]),
                                 "{ " + body + " }", "r,l,~{memory}", side_effect=True)
         IRBuilder.call(asm, [dest, desc])

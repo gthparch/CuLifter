@@ -157,6 +157,22 @@ def test_full_tmem_allocation_on_sm100(sm100_context, assemble_sm100a):
         check(cuda.cuModuleUnload(module))
 
 
+@pytest.mark.parametrize("group,cta", [(1, ""), (2, ".2CTA")])
+@pytest.mark.parametrize("sass_shape,shape", [
+    ("", "128x256b"), (".128dp128bit", "128x128b"), (".4dp256bit", "4x256b"),
+    (".4x32dp128bit", "32x128b.warpx4"),
+    (".2x64dp128bit_lw01_lw23", "64x128b.warpx2::01_23"),
+    (".2x64dp128bit_lw02_lw13", "64x128b.warpx2::02_13"),
+])
+@pytest.mark.parametrize("fmt,suffix", [("", ""), (".U6x16P32", ".b8x16.b6x16_p32"),
+                                         (".U4x16P64", ".b8x16.b4x16_p64")])
+def test_column_copy_shapes_and_packing(group, cta, sass_shape, shape, fmt, suffix, assemble_sm100a):
+    lines = ["LDCU.64 UR6, c[0x0][0x380]", "UMOV UR4, 0",
+             f"UTCCP.T.S{cta}{sass_shape}{fmt} tmem[UR4], gdesc[UR6]"]
+    assert f"tcgen05.cp.cta_group::{group}.{shape}{suffix} [" in str(lift_kernel(lines, 100))
+    assemble_sm100a(lines)
+
+
 @pytest.mark.parametrize("group,modifier", [(1, ""), (2, ".2CTA")])
 def test_column_data_movement_and_fp16_survive_lifting(group, modifier):
     lines = [
