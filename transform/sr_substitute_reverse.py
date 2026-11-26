@@ -39,6 +39,25 @@ def process(instructions, offset_to_sr):
     new_instructions = []
 
     for inst in instructions:
+        # A wide constant load can cover several independent launch dimensions.
+        # Replacing only its low word with an S2R silently zeroes the others.
+        if inst.opcodes[0] in ("LDC", "ULDC", "LDCU") and len(inst.operands) == 2:
+            dest, src = inst.operands
+            if dest.is_reg_group and src.is_arg and (not src.is_reg or src.is_rz):
+                offsets = [src.offset + 4 * i for i in range(len(dest.reg_group))]
+                if any(offset in offset_to_sr for offset in offsets):
+                    for i, (word, offset) in enumerate(zip(dest.reg_group, offsets)):
+                        if offset in offset_to_sr:
+                            source = Operand.from_reg(offset_to_sr[offset], offset_to_sr[offset])
+                            opcode = "S2R"
+                        else:
+                            source = Operand.from_cm(f"c[0x0][{offset:#x}]", offset)
+                            opcode = inst.opcodes[0]
+                        new_instructions.append(Instruction(
+                            id=f"{inst.id}_word{i}", opcodes=[opcode], operands=[word, source],
+                            parentBB=inst.parent, pflag=inst.pflag.clone() if inst.pflag else None))
+                    count += len(offsets)
+                    continue
         for idx, operand in enumerate(inst.operands):
             # A register-indexed read can have the same displacement as a
             # special register while addressing an ordinary constant-bank word.

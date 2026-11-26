@@ -751,6 +751,23 @@ class NVVMLifter(Lifter):
         return stack_size
 
     def _load_from_const_mem(self, builder, bank, byte_offset, target_ty, name=""):
+        # Driver-owned cooperative-grid workspace. ptxas materializes PTX
+        # envreg1/envreg2 as adjacent c[0] words, at different offsets on SM90.
+        isa = self.sir_module.isa
+        grid_base = None
+        if isa.startswith(("sm_80", "sm_86", "sm_89")):
+            grid_base = 0x8c
+        elif isa.startswith("sm_90"):
+            grid_base = 0x44
+        if bank == 0 and grid_base is not None and isinstance(target_ty, ir.IntType):
+            def envreg(index):
+                asm = ir.InlineAsm(ir.FunctionType(ir.IntType(32), []), f"mov.u32 $0, %envreg{index};", "=r")
+                return builder.call(asm, [], "grid_workspace_word")
+            if target_ty.width == 32 and byte_offset in (grid_base, grid_base + 4):
+                return envreg(1 + (byte_offset - grid_base) // 4)
+            if target_ty.width == 64 and byte_offset == grid_base:
+                return builder.or_(builder.zext(envreg(1), target_ty),
+                                   builder.shl(builder.zext(envreg(2), target_ty), ir.Constant(target_ty, 32)))
         if bank == 0 and getattr(self.elf, "blackwell_param_abi", False):
             # Blackwell ABI 6 stores block and grid dimensions in its launch
             # descriptor. A packed LDC.64 may read the adjacent X/Y components.
