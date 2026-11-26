@@ -36,6 +36,21 @@ class Instruction:
         self.users = {}
         self.reaching_defs = {}
 
+        if opcodes and opcodes[0] in self.TCGEN_MMA:
+            # cuobjdump prints collector controls on the descriptor operands.
+            # Decode before SSA expands shared descriptors to register pairs.
+            self.tcgen_collectors = ""
+            for index, side in enumerate(("A", "B")):
+                if len(operands) <= index:
+                    break
+                name = operands[index].name or ""
+                base, _, suffix = name.partition("].")
+                mode = {side + "_KEEP": "fill", side + "_REUSE": "lastuse",
+                        f"{side}_REUSE.{side}_KEEP": "use"}.get(suffix)
+                if mode and re.fullmatch(r"(?:gdesc|tmem)\[UR(?:\d+|Z)", base):
+                    self.tcgen_collectors += f".collector::{side.lower()}::{mode}"
+                    operands[index] = Operand.parse(base + "]")
+
         # Def/use operands layout correction
         self.use_op_start_idx = 1
         
@@ -1094,6 +1109,8 @@ class Instruction:
         # clone() is a faithful copy regardless of __init__ re-mutation.
         cloned_inst.operands = cloned_operands
         cloned_inst.use_op_start_idx = self.use_op_start_idx
+        if hasattr(self, "tcgen_collectors"):
+            cloned_inst.tcgen_collectors = self.tcgen_collectors
         cloned_inst.inst_content = self.inst_content
         cloned_inst.ctl_code = self.ctl_code
         return cloned_inst

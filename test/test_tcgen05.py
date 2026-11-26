@@ -341,3 +341,17 @@ def test_block_scaled_mma_zero_scale_addresses(assemble_sm100a):
     assert "mxf4nvf4.block_scale.scale_vec::2X" in ir
     assert "i32 0, i32 0)" in ir
     assemble_sm100a(lines)
+
+@pytest.mark.parametrize("space,operand_suffix,opcode_suffix,expected", [
+    ("gdesc", ".A_KEEP", "", ".collector::a::fill"),
+    ("tmem", ".A_REUSE.A_KEEP", "", ".collector::a::use"),
+    ("tmem", ".A_REUSE", ".ASHIFT", ".ashift.collector::a::lastuse"),
+    ("tmem", "", ".ASHIFT", ".ashift"),
+])
+def test_sm100_mma_collectors_and_post_shift(space, operand_suffix, opcode_suffix, expected, assemble_sm100a):
+    lines = ["LDCU.64 UR6, c[0x0][0x380]", "LDCU.64 UR8, c[0x0][0x388]",
+             "UMOV UR4, 0", "UMOV UR10, 0", "UMOV UR11, 0x08040010",
+             f"UTCHMMA{opcode_suffix} {space}[UR6]{operand_suffix}, gdesc[UR8], tmem[UR4], tmem[UR10], idesc[UR11], !UPT"]
+    ir = str(lift_kernel(lines, 100))
+    assert "tcgen05.mma.cta_group::1.kind::f16" + expected + " [$0]" in ir
+    assemble_sm100a(lines)

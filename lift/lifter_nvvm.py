@@ -2488,7 +2488,9 @@ class NVVMLifter(Lifter):
         opcode = Inst.opcodes[0]
         scaled = len(ops) == 8
         mods = set(Inst.opcodes[1:])
-        if (len(ops) not in (6, 8) or not ops[1].is_reg_pair or mods - {"2CTA", "4X"}
+        if (len(ops) not in (6, 8) or not ops[1].is_reg_pair or mods - {"2CTA", "4X", "ASHIFT"}
+                or ("ASHIFT" in mods and (scaled or ops[0].is_reg_pair or
+                    any(x in Inst.tcgen_collectors for x in ("::a::use", "::a::fill"))))
                 or ("4X" in mods and opcode != "UTCOMMA")
                 or (opcode == "UTCOMMA" and not scaled)
                 or (scaled and opcode not in ("UTCQMMA", "UTCOMMA"))):
@@ -2514,6 +2516,9 @@ class NVVMLifter(Lifter):
             kind = ("mxf8f6f4" if opcode == "UTCQMMA" else kind) + f".block_scale.scale_vec::{vector}"
         group = 2 if "2CTA" in mods else 1
         suffix = f".cta_group::{group}.kind::{kind}"
+        if "ASHIFT" in mods:
+            suffix += ".ashift"
+        suffix += Inst.tcgen_collectors
         ab = "$1, $2" if a.is_reg_pair else "[$1], $2"
         # The SASS mnemonic is shared. Bit 2 of idesc selects sparsity, even
         # when the fourth operand addresses metadata at TMEM column zero.
