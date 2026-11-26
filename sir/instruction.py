@@ -571,7 +571,9 @@ class Instruction:
         #   survives DCE. (32-bit window addrs, cluster-rank bits 24+.)
         # operand[1] = global src address (implicit 64-bit UR pair, no .64
         # suffix in SASS), operand[2] = copy size in 16-byte units.
-        elif self.opcodes[0] == "UBLKCP":
+        elif self.opcodes == ["UBLKCP", "G", "S"] and len(self.operands) == 3:
+            self.operands[0] = Operand.create_reg_pair(self.operands[0])
+        elif self.opcodes[:3] == ["UBLKCP", "S", "G"]:
             if len(self.operands) > 1 and self.operands[1].is_reg:
                 self.operands[1] = Operand.create_reg_pair(self.operands[1])
             base_reg = getattr(self.operands[0], 'reg', None)

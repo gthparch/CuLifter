@@ -34,3 +34,12 @@ def test_sm90_bulk_prefetch_uses_bytes_and_a_64bit_start():
     size = re.search(r"mov\.[bu]32\s+(%r\d+), 128;", ptx)
     assert addr and size
     assert f"cp.async.bulk.prefetch.L2.global [{addr[1]}], {size[1]};" in ptx
+
+def test_sm90_bulk_store_publishes_shared_data_to_a_full_global_pointer():
+    ptx = lift_ptx(["ULDC.64 UR4, c[0x0][0x210]", "UMOV UR7, 0x80", "UMOV UR8, 0x10",
+                    "UBLKCP.G.S [UR4], [UR7], UR8"], 90)
+    dst = re.search(r"ld\.param\.[bu]64\s+(%rd\d+), \[test_call_param_0\]", ptx)
+    assert dst and f"cp.async.bulk.global.shared::cta.bulk_group [{dst[1]}]," in ptx
+    assert "cp.async.bulk.commit_group;" in ptx and "cp.async.bulk.wait_group 0;" in ptx
+    assert re.search(r"mov\.[bu]32\s+%r\d+, 256;", ptx)
+    assert "mbarrier::complete_tx" not in ptx

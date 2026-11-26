@@ -4842,6 +4842,23 @@ class NVVMLifter(Lifter):
         uses = Inst.get_uses()
         i32 = self.ir.IntType(32)
         i64 = self.ir.IntType(64)
+        if Inst.opcodes == ["UBLKCP", "G", "S"]:
+            if len(uses) != 3 or not uses[0].is_reg_pair or not uses[1].is_mem_addr:
+                raise UnsupportedInstructionException("expected global destination pair, shared source and size")
+            dst = _get_val(uses[0], "ublkcp_global_destination")
+            src = self._shared_gep(IRBuilder, _get_val(uses[1], "ublkcp_shared_source"), "ublkcp_smem")
+            units = self._insert_type_cast_if_needed(IRBuilder, _get_val(uses[2], "ublkcp_units"), i32, "units32")
+            nbytes = IRBuilder.shl(units, self.ir.Constant(i32, 4))
+            body = self._elect_one_wrap("cp.async.bulk.global.shared::cta.bulk_group [$0], [$1], $2")
+            # A SASS scoreboard may complete the store without ACQBULK.
+            # Retire this raw store before subsequent shared reuse/global reads.
+            body += " cp.async.bulk.commit_group; cp.async.bulk.wait_group 0;"
+            asm = self.ir.InlineAsm(self.ir.FunctionType(self.ir.VoidType(), [i64, i64, i32]),
+                                    body, "l,l,r,~{memory}", side_effect=True)
+            IRBuilder.call(asm, [dst, IRBuilder.ptrtoint(src, i64), nbytes])
+            return
+        if Inst.opcodes not in (["UBLKCP", "S", "G"], ["UBLKCP", "S", "G", "MULTICAST"]):
+            raise UnsupportedInstructionException(f"unsupported bulk copy direction or modifiers: {Inst.opcodes}")
         mem_ops = [op for op in uses if op.is_mem_addr]
         if len(mem_ops) < 2:
             raise UnsupportedInstructionException(f"UBLKCP needs 2 mem ops: {Inst.opcodes}")
