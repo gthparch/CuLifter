@@ -3594,7 +3594,8 @@ class NVVMLifter(Lifter):
         else:
             elem_ty = self.ir.IntType(32)
 
-        ptr = _as_pointer(addr_val, elem_ty, "red_ptr", addrspace=1)
+        space = 0 if self.sir_module.isa.startswith(("sm_90", "sm_100", "sm_120")) else 1
+        ptr = _as_pointer(addr_val, elem_ty, "red_ptr", addrspace=space)
         src_val = self._insert_type_cast_if_needed(IRBuilder, src_val, elem_ty, "red_val")
 
         if data_type == "F16x2" and op_type == "ADD":
@@ -3661,6 +3662,12 @@ class NVVMLifter(Lifter):
         src_op = uses[-1]
         src_val = _get_val(src_op, "atom_src_val")
         
+        # ATOM is the generic-address opcode. ATOMG and ATOMS have their own
+        # lifters. A Hopper shared-window address can survive spills before use.
+        generic_window = self.sir_module.isa.startswith(("sm_90", "sm_100", "sm_120"))
+        space = 0 if generic_window else 1
+        if data_type is None and (generic_window or self.sir_module.isa.startswith(("sm_80", "sm_86", "sm_89"))):
+            data_type = "U32"  # ptxas spells .add.u32 as ATOM.E.ADD, .add.f32 explicitly as .F32
         if data_type == "F16x2":
             # F16x2: two FP16 values packed in 32-bit word
             # Use i32 for the atomic operation, will be interpreted as packed FP16x2
@@ -3689,7 +3696,7 @@ class NVVMLifter(Lifter):
             addr_val,
             elem_ty,
             f"{ptr_op.get_ir_name(self)}_atom_addr" if ptr_op.is_reg else "atom_addr_ptr",
-            addrspace=1,
+            addrspace=space,
         )
         
         if src_val.type != elem_ty:
@@ -3744,7 +3751,7 @@ class NVVMLifter(Lifter):
             if isinstance(elem_ty, (ir.FloatType, ir.DoubleType)):
                 bits = 32 if isinstance(elem_ty, ir.FloatType) else 64
                 cas_ty = self.ir.IntType(bits)
-                ptr = _as_pointer(addr_val, cas_ty, "atom_cas_ptr", addrspace=1)
+                ptr = _as_pointer(addr_val, cas_ty, "atom_cas_ptr", addrspace=space)
             cmp_val = self._insert_type_cast_if_needed(IRBuilder, cmp_val, cas_ty, "atom_cmp")
             new_val = self._insert_type_cast_if_needed(IRBuilder, new_val, cas_ty, "atom_new")
             sys_cas = None

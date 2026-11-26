@@ -377,3 +377,14 @@ def test_wide_constant_load_returns_each_word_in_order(opcode, reg, width):
         call(address, 0xfedcba9876543210, 0)
         expected = [address & 0xffffffff, address >> 32, 0x76543210, 0xfedcba98]
         assert list(out) == expected[:words] + [0xdeadbeef] * (4 - words)
+
+
+@pytest.mark.parametrize("opcode,operation", [
+    ("ATOM.E.ADD.STRONG.GPU PT, R6, [R2.64], R4", "atomicrmw add"),
+    ("ATOM.E.ADD.F32.STRONG.GPU PT, R6, [R2.64], R4", "atomicrmw fadd"),
+    ("RED.E.ADD.STRONG.GPU [R2.64], R4", "atomicrmw add"),
+])
+def test_generic_atomic_resolves_shared_window(opcode, operation):
+    lifted = str(lift_kernel(["LDC.64 R2, c[0x0][0x210]", "MOV R4, 0x1", opcode], 90))
+    assert "call i64 @__culifter_shared_window_resolve" in lifted
+    assert operation + " ptr " in lifted
