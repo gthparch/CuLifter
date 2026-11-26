@@ -126,7 +126,7 @@ class NVVMLifter(Lifter):
                 mark_full_tmem_alloc(func)
 
     def get_transform_passes(self):
-        gpu_collectives = ("UTMACCTL", "CCTL", "PREEXIT", "LDGDEPBAR", "UCGABAR_ARV", "UCGABAR_WAIT", "HGMMA", "WGMMA", "QGMMA", "IGMMA")
+        gpu_collectives = ("UBLKPF", "UTMACCTL", "CCTL", "PREEXIT", "LDGDEPBAR", "UCGABAR_ARV", "UCGABAR_WAIT", "HGMMA", "WGMMA", "QGMMA", "IGMMA")
         return [
             BuildCFG(),
             # Restore warp-synchronous semantics broken by PBRA branch-splitting
@@ -4787,6 +4787,19 @@ class NVVMLifter(Lifter):
         asm = self.ir.InlineAsm(self.ir.FunctionType(self.ir.VoidType(), [i64]),
                                 prefetch + " [$0];", "l,~{memory}", side_effect=True)
         IRBuilder.call(asm, [address])
+
+    @lift_for("UBLKPF")
+    def lift_ublkpf(self, Inst, IRBuilder, IRRegs, block_map=None, _get_val=None, **kwargs):
+        uses = Inst.get_uses()
+        if Inst.opcodes != ["UBLKPF", "L2"] or len(uses) != 2 or not uses[0].is_mem_addr:
+            raise UnsupportedInstructionException(f"unsupported bulk prefetch form: {Inst.opcodes}")
+        i64, i32 = self.ir.IntType(64), self.ir.IntType(32)
+        addr = self._insert_type_cast_if_needed(IRBuilder, _get_val(uses[0], "bulk_pf_addr"), i64, "bulk_pf_ptr")
+        units = self._insert_type_cast_if_needed(IRBuilder, _get_val(uses[1], "bulk_pf_units"), i32, "bulk_pf_count")
+        size = IRBuilder.shl(units, self.ir.Constant(i32, 4))
+        asm = self.ir.InlineAsm(self.ir.FunctionType(self.ir.VoidType(), [i64, i32]),
+                                "cp.async.bulk.prefetch.L2.global [$0], $1;", "l,r,~{memory}", side_effect=True)
+        IRBuilder.call(asm, [addr, size])
 
     @lift_for("UBLKCP")
     def lift_ublkcp(self, Inst, IRBuilder, IRRegs, block_map=None, _get_val=None, **kwargs):

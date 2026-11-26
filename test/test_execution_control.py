@@ -26,3 +26,11 @@ def test_sm90_tensor_and_data_prefetch_preserve_64bit_addresses():
         ptx = lift_ptx([load + ", c[0x0][0x210]", op], 90)
         address = re.search(r"ld\.param\.[bu]64\s+(%rd\d+), \[test_call_param_0\]", ptx)
         assert address and f"{expected} [{address[1]}];" in ptx
+
+
+def test_sm90_bulk_prefetch_uses_bytes_and_a_64bit_start():
+    ptx = lift_ptx(["ULDC.64 UR4, c[0x0][0x210]", "UMOV UR6, 0x8", "UBLKPF.L2 [UR4], UR6"], 90)
+    addr = re.search(r"ld\.param\.[bu]64\s+(%rd\d+), \[test_call_param_0\]", ptx)
+    size = re.search(r"mov\.[bu]32\s+(%r\d+), 128;", ptx)
+    assert addr and size
+    assert f"cp.async.bulk.prefetch.L2.global [{addr[1]}], {size[1]};" in ptx

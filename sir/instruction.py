@@ -169,7 +169,7 @@ class Instruction:
             self.use_op_start_idx = 2
 
         # Prefetch consumes its address without defining a destination.
-        elif self.opcodes == ["UTMACCTL", "PF"] or self.opcodes in (["CCTL", "E", "PF1"], ["CCTL", "E", "PF2"]):
+        elif self.opcodes in (["UTMACCTL", "PF"], ["CCTL", "E", "PF1"], ["CCTL", "E", "PF2"], ["UBLKPF", "L2"]):
             self.use_op_start_idx = 0
 
         # Store and Branch have no def op (UBLKCP: TMA bulk copy writes
@@ -543,9 +543,8 @@ class Instruction:
                 self.operands.append(Operand.from_reg(barrier, barrier))
 
         # The unsuffixed PF address uses a full GPR/UR pair on SM90.
-        elif (self.opcodes == ["UTMACCTL", "PF"] or
-              self.opcodes in (["CCTL", "E", "PF1"], ["CCTL", "E", "PF2"])):
-            if len(self.operands) == 1 and self.operands[0].is_mem_addr:
+        elif self.opcodes in (["UTMACCTL", "PF"], ["CCTL", "E", "PF1"], ["CCTL", "E", "PF2"], ["UBLKPF", "L2"]):
+            if self.operands and self.operands[0].is_mem_addr:
                 self.operands[0] = Operand.create_reg_pair(self.operands[0])
 
         # UBLKCP.S.G [UR6], [UR4], UR10 ;  (cp.async.bulk global→shared)
