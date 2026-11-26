@@ -72,6 +72,7 @@ class DCE(SaSSTransform):
             "UTCQMMA",
             "UTCOMMA",
             "UTCCP",
+            "UTCSHIFT",
             "STTM",
             "UTCATOMSWS",
             "TMEMALLOC1", "TMEMALLOC2",

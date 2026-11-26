@@ -210,7 +210,7 @@ class Instruction:
         # KeyError at lift (FA fwd: UR13's def dropped, SYNCS on the same
         # barrier then read an undefined register).
         elif self.is_branch() or self.opcodes[0] in (
-                "RED", "REDG", "UBLKCP", "UBLKRED", "UTMALDG", "UTMASTG", "UTCIMMA", "UTCHMMA", "UTCQMMA", "UTCOMMA", "UTCCP", "STTM", "UTCBAR",
+                "RED", "REDG", "UBLKCP", "UBLKRED", "UTMALDG", "UTMASTG", "UTCIMMA", "UTCHMMA", "UTCQMMA", "UTCOMMA", "UTCCP", "UTCSHIFT", "STTM", "UTCBAR",
                 "UGETNEXTWORKID", "TMEMALLOC1", "TMEMALLOC2", "TMEMFREE2", "EXIT"):
             self.use_op_start_idx = 0
 

@@ -534,6 +534,7 @@ class TypeAnalysis(SaSSTransform):
             "UGETNEXTWORKID.SELFCAST": [[], [INT32, INT32]],
             "UGETNEXTWORKID.BROADCAST": [[], [INT32, INT32]],
             "UTCCP": [[], [INT32, INT64]],
+            "UTCSHIFT": [[], [INT32]],
             "UTCBAR": [[], [INT32, INT32]],
             "UTCBAR.MULTICAST": [[], [INT32, INT32, INT32]],
             "UTCATOMSWS.FIND_AND_SET": [[BOOL, INT32], [INT32]],

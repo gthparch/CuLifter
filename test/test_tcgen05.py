@@ -2,6 +2,7 @@ import ctypes as ct
 import os
 import re
 import shutil
+import sys
 
 import pytest
 from llvmlite import binding as llvm
@@ -12,7 +13,7 @@ from transform.tmem_alloc import mark_full_tmem_alloc
 from utils.elf import Elf
 from .test_ldtm_functional import sm100_context
 from .test_nvvm_sass_regressions import FIXTURES, lift_kernel, parse_kernel
-from .test_utils import run_cmd
+from .test_utils import ROOT, run_cmd
 
 
 ALLOC_FREE = [
@@ -155,6 +156,21 @@ def test_full_tmem_allocation_on_sm100(sm100_context, assemble_sm100a):
             check(cuda.cuMemFree_v2(output))
     finally:
         check(cuda.cuModuleUnload(module))
+
+
+@pytest.mark.parametrize("group,modifier", [(1, ""), (2, ".2CTA")])
+def test_standalone_tensor_shift_roundtrip(group, modifier, tmp_path, assemble_sm100a):
+    lines = ["LDCU UR4, c[0x0][0x380]", f"UTCSHIFT{modifier}.DOWN tmem[UR4]"]
+    cubin = assemble_sm100a(lines)
+    sass = tmp_path / "input.sass"
+    sass.write_text(run_cmd(["cuobjdump", "-sass", cubin], tmp_path))
+    assert f"UTCSHIFT{modifier}.DOWN" in sass.read_text()
+    ir_file = tmp_path / "recovered.ll"
+    log = run_cmd([sys.executable, ROOT / "main.py", "-i", sass, cubin, "-o", ir_file.with_suffix("")], tmp_path)
+    assert "unsupported instruction" not in log
+    ir = llvm.parse_assembly(ir_file.read_text())
+    ir.verify()
+    assert f"tcgen05.shift.cta_group::{group}.down" in str(ir)
 
 
 @pytest.mark.parametrize("group,cta", [(1, ""), (2, ".2CTA")])

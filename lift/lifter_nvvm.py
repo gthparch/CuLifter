@@ -2457,6 +2457,19 @@ class NVVMLifter(Lifter):
         start = builder.and_(builder.add(value, builder.lshr(delta, self.ir.Constant(i64, 4))), field)
         return builder.or_(builder.and_(value, self.ir.Constant(i64, ~0x3fff)), start)
 
+    @lift_for("UTCSHIFT")
+    def lift_utcshift(self, Inst, IRBuilder, IRRegs, block_map=None, _get_val=None, **kwargs):
+        ops = Inst.get_uses()
+        if Inst.opcodes[1:] not in (["DOWN"], ["2CTA", "DOWN"]) or len(ops) != 1 or not ops[0].is_mem_addr:
+            raise UnsupportedInstructionException(f"unsupported tensor-memory shift {Inst}")
+        word = self.ir.IntType(32)
+        addr = self._insert_type_cast_if_needed(IRBuilder, _get_val(ops[0], "shift_addr"), word, "shift_base")
+        group = 2 if "2CTA" in Inst.opcodes else 1
+        op = self._elect_one_wrap(f"tcgen05.shift.cta_group::{group}.down [$0]")
+        asm = self.ir.InlineAsm(self.ir.FunctionType(self.ir.VoidType(), [word]),
+                                "{ " + op + " }", "r,~{memory}", side_effect=True)
+        IRBuilder.call(asm, [addr])
+
     @lift_for("UTCCP")
     def lift_utccp(self, Inst, IRBuilder, IRRegs, block_map=None, _get_val=None, **kwargs):
         mods = [m.upper() for m in Inst.opcodes[1:]]
