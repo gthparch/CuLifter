@@ -173,3 +173,25 @@ def test_dynamic_size_matches_parameter_and_ownership_masks(change):
 def test_ownership_mask_materializations(version, original, replacement, recognized):
     insts, _ = recover(version, [(original, replacement)])
     assert any(i.opcodes == ["TMEMALLOC1"] for i in insts) == recognized
+
+
+@pytest.mark.parametrize("change", [
+    None,
+    ("/*04d0*/ STS [UR8+0x208]", "/*04d0*/ STS [UR8+0x20c]"),
+    ("MOV R4, 0x7d0", "MOV R4, 0x7c0"),
+    ("IMAD.MOV.U32 R9, RZ, RZ, 0xf", "IMAD.MOV.U32 R9, RZ, RZ, 0x7"),
+    ("STAS [R8.64], R6", "STAS [R10.64], R6"),
+])
+def test_paired_recycled_publication_registers(change):
+    from transform.tmem_pair import recover_tmem_pair
+
+    source = (Path(__file__).parent / "sm100_optest" / "column_pair_recycle_12.sass").read_text()
+    if change:
+        before, after = change
+        assert source.count(before) == 1
+        source = source.replace(before, after)
+    func, = Module("pair", SaSSParser(source, None)).functions
+    recovered = recover_tmem_pair(func, guarded_static_bytes=0x60c)
+    assert bool(recovered) == (change is None)
+    ops = [inst for inst in func.instructions if inst.opcodes[0] in ("TMEMALLOC2", "TMEMFREE2")]
+    assert [i.operands[-1].immediate_value for i in ops] == ([] if change else [128, 128])

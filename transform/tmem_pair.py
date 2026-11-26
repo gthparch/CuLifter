@@ -436,8 +436,8 @@ def _recover_ranked_pair(insts, by_pc):
 
 
 @lru_cache(maxsize=1)
-def _ranked_guard_pattern():
-    return _compile(_read_lines("129_ranked_guard"))
+def _ranked_guard_patterns():
+    return tuple(_compile(_read_lines(name)) for name in ("129_ranked_guard", "129_ranked_recycled"))
 
 
 def _recover_guarded_ranked_pair(insts, by_pc, static_bytes):
@@ -448,7 +448,7 @@ def _recover_guarded_ranked_pair(insts, by_pc, static_bytes):
     sites = [i for i, inst in enumerate(insts) if inst.opcodes[0] == "UTCATOMSWS"]
     if len(sites) != 3:
         return
-    alloc_pat, free_pat = _ranked_guard_pattern(), _aligned_patterns("129_multi")[1]
+    free_pat = _aligned_patterns("129_multi")[1]
     def locate(pattern, site):
         # Labels bind PCs and consume no SASS instructions.
         prefix = 0
@@ -458,7 +458,10 @@ def _recover_guarded_ranked_pair(insts, by_pc, static_bytes):
             prefix += not line.endswith(":")
         index = site - prefix
         return index, _match(pattern, insts, index, by_pc) if index >= 0 else None
-    start, alloc = locate(alloc_pat, sites[0])
+    for pattern in _ranked_guard_patterns():
+        start, alloc = locate(pattern, sites[0])
+        if alloc:
+            break
     release, dealloc = locate(free_pat, sites[-1])
     if not alloc or not dealloc:
         return
