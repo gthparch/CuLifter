@@ -120,3 +120,25 @@ def test_single_placement_lifetime(version, old, new, nvdisasm):
     assert [[o.immediate_value for o in i.operands] for i in allocs] == ([] if old else [[0x1a08, 32]])
     assert bool(guarded) == (not old and version == 12)
     assert sum(i.opcodes[-1] == "ALIGNED_RELEASE" for i in func.instructions) == len(allocs)
+
+
+@pytest.mark.parametrize("change", [
+    None,
+    ("/*0210*/ NOP", "/*0210*/ @P3 BRA 0x400"),  # reach second allocation with the first run live
+    ("/*05e0*/ LDS R0, [UR4]", "/*05e0*/ LDS R0, [UR4+0x4]"),  # second free reads another slot
+    ("/*0020*/ BAR.SYNC.DEFER_BLOCKING 0x1, 0x20", "/*0020*/ BAR.SYNC.DEFER_BLOCKING 0x1, 0x10"),
+])
+def test_shared_slot_reused_after_release(change):
+    # CUDA 13.3: a warp allocates 32 columns, frees them, then allocates
+    # 64 columns into the same slot and frees those. The file is real SASS.
+    source = (Path(__file__).parent / "sm100_optest" / "column_reused_slot_13.sass").read_text()
+    if change:
+        before, after = change
+        assert source.count(before) == 1
+        source = source.replace(before, after)
+    func, = Module("reuse", SaSSParser(source, None)).functions
+    recover_single_aligned(func, static_bytes=0x404)
+    allocations = [i for i in func.instructions if i.opcodes == ["TMEMALLOC1"]]
+    frees = [i for i in func.instructions if i.opcodes[-1] == "ALIGNED_RELEASE"]
+    assert [i.operands[1].immediate_value for i in allocations] == ([] if change else [32, 64])
+    assert [i.operands[-1].immediate_value for i in frees] == ([] if change else [32, 64])

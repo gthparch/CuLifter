@@ -30,6 +30,7 @@ class _Flow:
         self.defs = [_registers(inst.get_defs()) for inst in insts]
         self.groups = {}
         self.values = {}
+        self.first_warp_edges = {}
         syncs, calls, stubs = {}, {}, {}
         for i, inst in enumerate(insts):
             op = inst.opcodes[0]
@@ -83,6 +84,46 @@ class _Flow:
     def single_entry(self, start, end):
         for i in range(start + 1, end):
             _require(all(start <= p < end for p in self.pred[i]))
+
+    def previous_events(self, site, events):
+        # Trap paths cannot execute the next lifetime. _Flow checked that
+        # every direct call in this kernel enters an unconditional BPT.TRAP.
+        found = set()
+        for first_warp in (True, False):
+            visited, pending = set(), [site]
+            while pending:
+                successor = pending.pop()
+                for i in self.pred[successor]:
+                    if i in visited or self.insts[i].is_call():
+                        continue
+                    if not self.warp_edge(i, successor, first_warp):
+                        continue
+                    visited.add(i)
+                    if i in events:
+                        found.add(i)
+                    elif i == 0:
+                        found.add(None)
+                    else:
+                        pending.append(i)
+        return found
+
+    def warp_edge(self, i, successor, first_warp):
+        inst = self.insts[i]
+        if inst.opcodes not in (["BRA"], ["EXIT"]) or not inst.pflag:
+            return True
+        if i not in self.first_warp_edges:
+            try:
+                condition = self.value(i, inst.pflag.reg)
+            except _Unproven:
+                condition = None
+            self.first_warp_edges[i] = (bool(inst.pflag.is_not_reg) if condition == "outside-first-warp" else None)
+        taken_in_first_warp = self.first_warp_edges[i]
+        if taken_in_first_warp is None:
+            return True
+        branch_taken = first_warp == taken_in_first_warp
+        if inst.is_exit():
+            return not branch_taken
+        return (self.target(i) == successor) == branch_taken
 
     def writers(self, site, reg):
         pending, seen, found = list(self.pred[site]), set(), set()
@@ -140,6 +181,12 @@ class _Flow:
         _require(operands and operands[0].name == reg)
         if opcode in ("S2R", "S2UR") and len(operands) == 2 and operands[1].name == "SR_CgaCtaId":
             return "rank"
+        if opcode == "S2R" and len(operands) == 2 and operands[1].name == "SR_TID.X":
+            return "thread-x"
+        if (opcode in ("ISETP.GT.U32.AND", "ISETP.GE.U32.AND") and len(operands) == 5 and
+                operands[1].name == operands[4].name == "PT" and arg(2) == "thread-x" and
+                arg(3) == (31 if opcode.startswith("ISETP.GT.") else 32)):
+            return "outside-first-warp"
         if opcode in ("MOV", "UMOV") and len(operands) == 2:
             return arg(1)
         if (opcode in ("IMAD.MOV.U32", "IMAD.U32") and len(operands) == 4 and
@@ -180,6 +227,18 @@ def _protocols():
         allocs.append((guarded, _compile(core)))
         if not guarded:
             allocs.append((guarded, _compile([core[0], "NOP", *core[1:]])))
+            # Later allocations can reload CTA rank in the elected arm and
+            # overwrite that register with the ownership-map address.
+            if form == "unit":
+                allocs.append((False, _compile([core[0], "UMOV UR10, STATIC_DST",
+                                                "ULEA UR10, UR9, UR10, 0x18", "NOP", *core[1:]])))
+            ranked = core.copy()
+            ranked.insert(2, "S2UR UR5, SR_CgaCtaId")
+            lea = ranked.index("ULEA UR5, UR9, UR4, 0x18")
+            ranked.pop(lea)
+            ranked.insert(ranked.index("DEPBAR.LE SB0, 0x36"), "ULEA UR5, UR5, UR4, 0x18")
+            for padding in range(4):
+                allocs.append((guarded, _compile([ranked[0], *(["NOP"] * padding), *ranked[1:]])))
             # ptxas can give the first find and retry separate write barriers.
             split = core.copy()
             barrier = "DEPBAR.LE SB0, 0x36"
@@ -195,6 +254,10 @@ def _protocols():
         release = lines[start:end + 1]
         single_unit = form in ("unit", "129_unit_gpr")
         frees.append((guarded, single_unit, "R0", _compile(release)))
+        if form == "unit":
+            tail = {"IMAD.U32 R2, RZ, RZ, UR4": "IMAD.U32 R3, RZ, RZ, UR4",
+                    "REDUX UR6, R2": "REDUX UR6, R3"}
+            frees.append((False, True, "R0", _compile([tail.get(line, line) for line in release])))
         if form == "129_unit_gpr":
             # An ordinary register addresses the map. The incoming handle's
             # register is recycled as the low-half check after its last use.
@@ -223,6 +286,34 @@ class _Allocation:
     retry: int
     elect: int
     join: int
+
+
+def _release_join(flow, elect):
+    # ptxas can start the next election immediately after the preceding
+    # collective release. Only the successful free and its two trap exits
+    # may feed this join. All release protocols are checked before rewriting.
+    predecessors = flow.pred[elect]
+    if len(predecessors) != 3:
+        return False
+    success = []
+    for i in predecessors:
+        if flow.insts[i].is_call():
+            continue
+        if flow.insts[i].opcodes != ["BRA"] or flow.insts[i].pflag or not i:
+            return False
+        if not flow.insts[i - 1].is_call():
+            success.append(i)
+    if len(success) != 1:
+        return False
+    i, = success
+    free = i - 1
+    while free >= 0 and ".".join(flow.insts[free].opcodes) in (
+            "ISETP.EQ.U32.AND", "IMAD.U32", "ATOMS.AND", "NOP"):
+        free -= 1
+    if free < 0 or flow.insts[free].opcodes != ["UTCATOMSWS", "AND"]:
+        return False
+    flow.single_entry(free, i + 1)
+    return True
 
 
 def _allocation(flow, first, retry, guarded_bytes, static_bytes):
@@ -263,7 +354,14 @@ def _allocation(flow, first, retry, guarded_bytes, static_bytes):
             start -= 1
     else:
         end = join
-    _require(start >= 0 and insts[start].opcodes == ["WARPSYNC", "ALL"] and not insts[start].pflag)
+    _require(start >= 0)
+    boundary = insts[start]
+    synced = not boundary.pflag and (boundary.opcodes == ["WARPSYNC", "ALL"] or
+             (not guarded and boundary.opcodes == ["BAR", "SYNC", "DEFER_BLOCKING"] and
+              len(boundary.operands) == 2 and boundary.operands[1].immediate_value == 32))
+    if not synced:
+        _require(not guarded and _release_join(flow, elect))
+        start = elect
     flow.single_entry(start, join)
 
     # Both successful FIND edges produce the same symbolic group. Follow it
@@ -348,29 +446,39 @@ def recover_lifetimes(insts, sites, guarded_bytes, static_bytes):
         frees = [i for i in sites if insts[i].opcodes == ["UTCATOMSWS", "AND"]]
         _require(len(finds) == 2 * len(frees) and len(sites) == len(finds) + len(frees) and frees)
         flow = _Flow(insts)
-        allocs = {}
+        allocs, releases = [], []
         for first, retry in zip(finds[::2], finds[1::2]):
             alloc = _allocation(flow, first, retry, guarded_bytes, static_bytes)
-            _require(alloc.slot not in allocs and int(insts[alloc.elect].id, 16) + 1 not in flow.pc)
-            allocs[alloc.slot] = alloc
-        guarded = next(iter(allocs.values())).guarded
-        _require(all(alloc.guarded == guarded for alloc in allocs.values()))
-        released = {}
+            _require(int(insts[alloc.elect].id, 16) + 1 not in flow.pc)
+            allocs.append(alloc)
+        guarded = allocs[0].guarded
+        _require(all(alloc.guarded == guarded for alloc in allocs))
         for free in frees:
             slot, columns, load = _release(flow, free, guarded)
-            _require(slot in allocs and slot not in released and
-                     allocs[slot].join < load <= free and allocs[slot].columns == columns)
-            released[slot] = free
+            releases.append((free, slot, columns, load))
+
+        for slot in {alloc.slot for alloc in allocs}:
+            lifetimes = [alloc for alloc in allocs if alloc.slot == slot]
+            ends = [release for release in releases if release[1] == slot]
+            _require(len(ends) == len(lifetimes))
+            free_events = {free for free, _, _, _ in ends}
+            events = {a.join for a in lifetimes} | free_events
+            for i, (a, (free, _, columns, load)) in enumerate(zip(lifetimes, ends)):
+                _require(a.join < load <= free and a.columns == columns)
+                if len(lifetimes) > 1:
+                    _require((not i or ends[i - 1][0] < a.elect) and
+                             flow.previous_events(a.elect, events) <= (free_events | {None}) and
+                             flow.previous_events(load, events) == {a.join} and
+                             flow.previous_events(free, events) == {a.join})
     except _Unproven:
         return False
 
     # Defer every edit until the entire set matches. Visit elections in
     # reverse program order so insertion does not invalidate instruction indices.
-    for slot, free in released.items():
+    for free, _, columns, _ in releases:
         insts[free].opcodes.append("ALIGNED_RELEASE")
-        columns = allocs[slot].columns
         insts[free].operands.append(Operand.from_immediate(str(columns), columns))
-    for alloc in reversed(allocs.values()):
+    for alloc in reversed(allocs):
         address = Operand.from_immediate(hex(alloc.slot), alloc.slot)
         for i in (alloc.first, alloc.retry):
             insts[i].opcodes.append("ALLOCATED")
