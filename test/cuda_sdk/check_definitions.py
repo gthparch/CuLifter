@@ -12,7 +12,7 @@ module = binding.parse_assembly(source)
 defined = {fn.name for fn in module.functions if not fn.is_declaration}
 if not names or names - defined:
     sys.exit(f"Missing SASS functions in IR: {sorted(names - defined)} (input count {len(names)})")
-if any(name.startswith("sass_unsupported_") for name in defined):
+if any(fn.name.startswith("sass_unsupported_") for fn in module.functions):
     sys.exit("Unsupported SASS placeholders in verified IR")
 if backend == "nvvm":
     annotated = set(re.findall(r'@"?([^"\s,]+)"?,\s*!"kernel",\s*i32 1', source))

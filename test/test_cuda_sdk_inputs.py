@@ -14,6 +14,8 @@ ANNOTATION = '!nvvm.annotations = !{!0}\n!0 = !{ptr @example, !"kernel", i32 1}\
     ("64bit elf: sm=90", "define void @example() { ret void }\n" + ANNOTATION, False),
     ("Function : example", "declare void @example()\n" + ANNOTATION, False),
     ("Function : example", "define void @example() { ret void }\n", False),
+    ("Function : example", "define void @example() { call void @sass_unsupported_xyz() ret void }\n" +
+     "declare void @sass_unsupported_xyz()\n" + ANNOTATION, False),
     ("Function : example", "define void @example() { ret void }\n" +
      "define weak void @sass_unsupported_xyz() { ret void }\n" + ANNOTATION, False),
 ])
