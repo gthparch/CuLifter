@@ -1028,12 +1028,13 @@ class NVVMLifter(Lifter):
                 self.llvm_module, func_ty,
                 "llvm.nvvm.mma.m16n8k16.row.col.f32.f32",
             )
-        elif name == "hmma16816f32_bf16":
-            # NVVM uses four packed i32 A fragments, two packed i32 B
-            # fragments and four f32 accumulators for the bf16 form.
+        elif name in ("hmma1688f32_bf16", "hmma16816f32_bf16"):
+            # Each i32 carries two BF16 inputs. K=8 uses two A registers
+            # and one B register per lane; K=16 doubles both input fragments.
+            k, packed = (8, 3) if name == "hmma1688f32_bf16" else (16, 6)
             func_ty = ir.FunctionType(ir.LiteralStructType([f32] * 4),
-                                      [ir.IntType(32)] * 6 + [f32] * 4)
-            func = ir.Function(self.llvm_module, func_ty, "llvm.nvvm.mma.m16n8k16.row.col.bf16")
+                                      [ir.IntType(32)] * packed + [f32] * 4)
+            func = ir.Function(self.llvm_module, func_ty, f"llvm.nvvm.mma.m16n8k{k}.row.col.bf16")
         elif name == "hmma16816f16":
             # m16n8k16 f16-input, f16-accum MMA. A:4 + B:2 + C:2 = 8 v2f16.
             v2f16 = ir.VectorType(ir.HalfType(), 2)
