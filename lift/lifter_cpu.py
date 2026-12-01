@@ -359,17 +359,9 @@ class CpuLifter(Lifter):
         self._maybe_emit_nvglobal_const4_ctor(llvm_module)
 
     def _should_load_const_from_memory(self, bank, byte_offset):
-        # Bank 0 holds kernel args + SRs that the host populates at launch
-        # time — those must come from runtime const_mem, not the static
-        # initializer. The one exception is c[0x0][0x28], which carries the
-        # per-kernel EIATTR_FRAME_SIZE (from the cubin's .nv.info). The
-        # SASS prologue computes its local-memory base as
-        # `LDC R1, c[0x0][0x28]; VIADD R1, R1, -frame_size`; if the load
-        # comes back as 0 (the default for a host-defined @const_mem) the
-        # base underflows in u32 and every LDL/STL goes out of bounds.
-        # Let the parent's _load_const_from_elf_const_data substitute the
-        # known constant for any load whose 4-byte range starts at 0x28.
-        if bank == 0 and byte_offset != 0x28:
+        # The host supplies arguments and launch registers. The stack base
+        # comes from the active kernel's .nv.info frame record.
+        if bank == 0 and byte_offset != self._sp_bank_offset():
             return True
         # Bank 4 is the loader-relocated pointer table. When the nv-global
         # ctor fills its slots at runtime, static folds of the section's

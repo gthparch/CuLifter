@@ -122,9 +122,12 @@ class Lifter:
             max_size = max(max_size, bank_size)
         return max_size
 
+    def _sp_bank_offset(self):
+        # ABI-6 Blackwell places the stack base directly before parameter zero.
+        return 0x37c if getattr(self.elf, "blackwell_param_abi", False) else 0x28
+
     def _sp_base_value(self, func_name):
-        """Value to materialise into c[0x0][0x28] (the per-thread stack-pointer
-        base used by the SASS local-mem prologue `LDC R1, c[0x0][0x28]`).
+        """Value to materialise into the per-thread SASS stack-pointer slot.
 
         The driver supplies the SP base at launch; the SASS then chains
         `IADD3 R1, R1, -<frame>` per (sub)function and adds it back on return.
@@ -147,13 +150,10 @@ class Lifter:
     def _build_const_mem_initializer(self, func_name, bank_size):
         i8 = self.ir.IntType(8)
         bank_initializers = []
-        # NVIDIA driver populates c[0x0][0x28] with the kernel's stack frame
-        # size at launch (used by SASS code as the SP base — `LDC R1,
-        # c[0x0][0x28]` followed by `VIADD R, R1, -frame_size` to compute
-        # the start of the per-thread local-mem region). The cubin records
-        # this as EIATTR_FRAME_SIZE; inject the value here so LDL/STL
-        # addressing resolves to a valid LocalMem offset.
+        # Local-memory addresses are offsets into the per-thread frame. The
+        # driver initializes the architecture-specific stack base at launch.
         frame_size = self._sp_base_value(func_name)
+        sp_offset = self._sp_bank_offset()
         for bank in range(self.NUM_CONST_MEM_BANKS):
             bank_bytes = [self.ir.Constant(i8, 0)] * bank_size
             words = self.elf.const_words(func_name, bank)
@@ -165,9 +165,9 @@ class Lifter:
                             bank_bytes[byte_offset + b] = self.ir.Constant(
                                 i8, (word >> (b * 8)) & 0xFF
                             )
-            if bank == 0 and frame_size and bank_size >= 0x2C:
+            if bank == 0 and frame_size and bank_size >= sp_offset + 4:
                 for b in range(4):
-                    bank_bytes[0x28 + b] = self.ir.Constant(
+                    bank_bytes[sp_offset + b] = self.ir.Constant(
                         i8, (frame_size >> (b * 8)) & 0xFF
                     )
             bank_initializers.append(self.ir.Constant.literal_array(bank_bytes))
@@ -231,22 +231,11 @@ class Lifter:
         num_bytes = width // 8
         func_name = self.curr_function.name
 
-        # SASS prologue idiom: `LDC R1, c[0x0][0x28]` followed by
-        # `VIADD R1, R1, -frame_size` initialises the per-thread stack
-        # pointer. The driver populates c[0x0][0x28] with the frame size
-        # at launch — the cubin records it as EIATTR_FRAME_SIZE. Inject
-        # the value so LDL/STL addressing resolves to a valid LocalMem
-        # offset instead of folding to 0.
-        if (
-            bank == 0
-            and not is_float
-            and byte_offset <= 0x28 < byte_offset + num_bytes
-            and hasattr(self.elf, "frame_size")
-        ):
-            fs = self._sp_base_value(func_name)
-            if fs:
-                shift = (0x28 - byte_offset) * 8
-                return self.ir.Constant(target_ty, fs << shift)
+        sp_offset = self._sp_bank_offset()
+        overlaps_sp = bank == 0 and byte_offset < sp_offset + 4 and sp_offset < byte_offset + num_bytes
+        frame_size = self._sp_base_value(func_name) if overlaps_sp else 0
+        if frame_size and not is_float and byte_offset == sp_offset and num_bytes == 4:
+            return self.ir.Constant(target_ty, frame_size)
 
         bank_size = self.elf.const_size_bytes(func_name, bank)
         if byte_offset < 0 or byte_offset + num_bytes > bank_size:
@@ -256,6 +245,14 @@ class Lifter:
         if result is None:
             return None
 
+        if frame_size:
+            # A subword or packed load can overlap just part of the driver word.
+            # Keep adjacent bytes from the ELF constant bank.
+            frame = frame_size.to_bytes(4, "little")
+            low, high = max(byte_offset, sp_offset), min(byte_offset + num_bytes, sp_offset + 4)
+            packed = bytearray(result.to_bytes(num_bytes, "little"))
+            packed[low-byte_offset:high-byte_offset] = frame[low-sp_offset:high-sp_offset]
+            result = int.from_bytes(packed, "little")
         if is_float:
             if width == 32:
                 result = struct.unpack('f', struct.pack('I', result & 0xFFFFFFFF))[0]

@@ -13,7 +13,8 @@ from utils.elf import Elf
 
 
 def lift_const_bank_kernel(lines, sm, args, *, stack_size=0):
-    elf = Elf(Path(__file__).parent / "sm100_optest" / "test_call_sm90.elf")
+    fixture_sm = sm if sm in (100, 120) else 90
+    elf = Elf(Path(__file__).parent / "sm100_optest" / f"test_call_sm{fixture_sm}.elf")
     name = "test_call"
     elf.arg_map[name] = args
     elf.frame_size[name] = stack_size
@@ -104,3 +105,27 @@ def test_hopper_uldc64_materializes_parameter_address_at_0x198(first_offset):
     ir = str(compiled.get_function("test_call"))
     assert "cvta.param.u64" in ir
     assert re.search(rf"sub i64 .*?, {first_offset}\b", ir)
+
+
+@pytest.mark.parametrize("sm", [100, 120])
+def test_blackwell_abi6_spill_frame_base(sm):
+    # The SM100/120 cuBLASLt MAGMA FP32 prologue loads ABI-6 word 0x37c
+    # before carving a 16-byte frame and spilling its K-loop address.
+    compiled = lift_const_bank_kernel([
+        "LDC R1, c[0x0][0x37c]", "IADD3 R1, R1, -0x10, RZ",
+        "LDC.64 R2, c[0x0][0x380]", "LDC.64 R6, c[0x0][0x388]",
+        "STL.64 [R1], R6", "LDL.64 R4, [R1]",
+        "STG.E [R2.64], R1", "STG.E.64 [R2.64+0x8], R4",
+    ], sm, [(0x380,8), (0x388,8)], stack_size=0x20)
+    result = (ctypes.c_uint64 * 2)(0,0)
+    run_with_param_bits(compiled, result, 0x123456789ABCDEF0)
+    assert tuple(result) == (0x10, 0x123456789ABCDEF0)
+
+def test_hopper_word_at_blackwell_sp_offset_remains_a_parameter():
+    compiled = lift_const_bank_kernel([
+        "LDC.64 R2, c[0x0][0x210]", "LDC.64 R6, c[0x0][0x37c]",
+        "STG.E.64 [R2.64], R6",
+    ], 90, [(0x210,8),(0x37c,8)], stack_size=32)
+    result = ctypes.c_uint64()
+    run_with_param_bits(compiled, result, 0x123456789ABCDEF0)
+    assert result.value == 0x123456789ABCDEF0
