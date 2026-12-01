@@ -2056,6 +2056,21 @@ class NVVMLifter(Lifter):
         self._set_val(IRBuilder, IRRegs, dest, val)
 
 
+    def _narrow_memory_type(self, modifiers):
+        if "U8" in modifiers or "S8" in modifiers:
+            return self.ir.IntType(8)
+        if "U16" in modifiers or "S16" in modifiers:
+            return self.ir.IntType(16)
+        return None
+
+    def _extend_narrow_register(self, builder, value, modifiers, name):
+        # The SASS register is a 32-bit word even if SSA inferred a float
+        # consumer. _set_val reinterprets these bits for the consumer.
+        word = self.ir.IntType(32)
+        if "S8" in modifiers or "S16" in modifiers:
+            return builder.sext(value, word, name + "_sext")
+        return builder.zext(value, word, name + "_zext")
+
     @lift_for("LDG", "LDG64", "LD")
     def lift_ldg(self, Inst, IRBuilder, IRRegs, block_map, _get_val=None, _as_pointer=None):
         dest = Inst.get_defs()[0]
@@ -2138,21 +2153,8 @@ class NVVMLifter(Lifter):
         # register. Emitting a full-width load would over-read and may fault
         # on a 1- or 2-byte-aligned pointer (CUDA_ERROR_MISALIGNED_ADDRESS).
         mods = [tok.upper() for tok in Inst.opcodes[1:]]
-        narrow_ty = None
-        is_signed = False
-        if "U8" in mods:
-            narrow_ty = self.ir.IntType(8)
-        elif "S8" in mods:
-            narrow_ty = self.ir.IntType(8)
-            is_signed = True
-        elif "U16" in mods:
-            narrow_ty = self.ir.IntType(16)
-        elif "S16" in mods:
-            narrow_ty = self.ir.IntType(16)
-            is_signed = True
-
-        use_narrow = narrow_ty is not None and isinstance(dest_ty, self.ir.IntType)
-        pointee_ty = narrow_ty if use_narrow else dest_ty
+        narrow_ty = self._narrow_memory_type(mods)
+        pointee_ty = narrow_ty or dest_ty
 
         addr_ptr = _as_pointer(
             addr,
@@ -2168,7 +2170,7 @@ class NVVMLifter(Lifter):
         # PTX volatile load via inline asm (not cached, not hoisted). Only the
         # plain 32/64-bit widths; narrow STRONG loads fall through to plain.
         is_strong = "STRONG" in mods
-        if is_strong and not use_narrow and isinstance(pointee_ty, (self.ir.IntType, self.ir.FloatType, self.ir.DoubleType)):
+        if is_strong and not narrow_ty and isinstance(pointee_ty, (self.ir.IntType, self.ir.FloatType, self.ir.DoubleType)):
             ld_w = pointee_ty.width if isinstance(pointee_ty, self.ir.IntType) else (64 if isinstance(pointee_ty, self.ir.DoubleType) else 32)
             if ld_w in (32, 64):
                 i64 = self.ir.IntType(64)
@@ -2186,11 +2188,8 @@ class NVVMLifter(Lifter):
                 val = self._load_ldg_data(Inst, IRBuilder, addr_ptr, pointee_ty, _get_val)
         else:
             val = self._load_ldg_data(Inst, IRBuilder, addr_ptr, pointee_ty, _get_val)
-        if use_narrow and dest_ty != narrow_ty:
-            if is_signed:
-                val = IRBuilder.sext(val, dest_ty, "ldg_sext")
-            else:
-                val = IRBuilder.zext(val, dest_ty, "ldg_zext")
+        if narrow_ty:
+            val = self._extend_narrow_register(IRBuilder, val, mods, "ldg")
         self._set_val(IRBuilder, IRRegs, dest, val)
 
 
@@ -2205,13 +2204,9 @@ class NVVMLifter(Lifter):
         # register to 1 or 2 bytes before storing. See lift_ldg for the
         # alignment rationale.
         mods = [tok.upper() for tok in Inst.opcodes[1:]]
-        narrow_ty = None
-        if "U8" in mods or "S8" in mods:
-            narrow_ty = self.ir.IntType(8)
-        elif "U16" in mods or "S16" in mods:
-            narrow_ty = self.ir.IntType(16)
-        if narrow_ty is not None and isinstance(v.type, self.ir.IntType) and v.type.width > narrow_ty.width:
-            v = IRBuilder.trunc(v, narrow_ty, "stg_trunc")
+        narrow_ty = self._narrow_memory_type(mods)
+        if narrow_ty:
+            v = self._insert_type_cast_if_needed(IRBuilder, v, narrow_ty, "stg")
 
         pointee_ty = v.type
         # STG is a global store (addrspace 1); ST (no G) is a generic store
@@ -2747,18 +2742,8 @@ class NVVMLifter(Lifter):
 
         # Narrow-width modifiers: LDS.U8/S8/U16/S16 — see lift_ldg.
         mods = [tok.upper() for tok in Inst.opcodes[1:]]
-        narrow_ty = None
-        is_signed = False
-        if "U8" in mods:
-            narrow_ty = self.ir.IntType(8)
-        elif "S8" in mods:
-            narrow_ty = self.ir.IntType(8); is_signed = True
-        elif "U16" in mods:
-            narrow_ty = self.ir.IntType(16)
-        elif "S16" in mods:
-            narrow_ty = self.ir.IntType(16); is_signed = True
-        use_narrow = narrow_ty is not None and isinstance(dest_ty, self.ir.IntType)
-        pointee_ty = narrow_ty if use_narrow else dest_ty
+        narrow_ty = self._narrow_memory_type(mods)
+        pointee_ty = narrow_ty or dest_ty
 
         addr = self._shared_gep(IRBuilder, addr, "lds_shared_addr")
         if addr.type.pointee != pointee_ty:
@@ -2771,11 +2756,8 @@ class NVVMLifter(Lifter):
         # Volatile so llc -O2 can't forward/elide warp-synchronous shared reads
         # (split's volatile __shared__ scan; see _patch_volatile_memops).
         val.volatile = True
-        if use_narrow and dest_ty != narrow_ty:
-            if is_signed:
-                val = IRBuilder.sext(val, dest_ty, "lds_sext")
-            else:
-                val = IRBuilder.zext(val, dest_ty, "lds_zext")
+        if narrow_ty:
+            val = self._extend_narrow_register(IRBuilder, val, mods, "lds")
         self._set_val(IRBuilder, IRRegs, dest, val)
 
 
@@ -2855,13 +2837,9 @@ class NVVMLifter(Lifter):
 
         # Narrow-width modifiers: STS.U8/S8/U16/S16 — see lift_stg.
         mods = [tok.upper() for tok in Inst.opcodes[1:]]
-        narrow_ty = None
-        if "U8" in mods or "S8" in mods:
-            narrow_ty = self.ir.IntType(8)
-        elif "U16" in mods or "S16" in mods:
-            narrow_ty = self.ir.IntType(16)
-        if narrow_ty is not None and isinstance(v.type, self.ir.IntType) and v.type.width > narrow_ty.width:
-            v = IRBuilder.trunc(v, narrow_ty, "sts_trunc")
+        narrow_ty = self._narrow_memory_type(mods)
+        if narrow_ty:
+            v = self._insert_type_cast_if_needed(IRBuilder, v, narrow_ty, "sts")
 
         pointee_ty = v.type
         addr = self._shared_gep(IRBuilder, addr, "sts_shared_addr")
@@ -2935,27 +2913,14 @@ class NVVMLifter(Lifter):
 
         # Narrow-width modifiers: LDL.U8/S8/U16/S16 — see lift_ldg.
         mods = [tok.upper() for tok in Inst.opcodes[1:]]
-        narrow_ty = None
-        is_signed = False
-        if "U8" in mods:
-            narrow_ty = self.ir.IntType(8)
-        elif "S8" in mods:
-            narrow_ty = self.ir.IntType(8); is_signed = True
-        elif "U16" in mods:
-            narrow_ty = self.ir.IntType(16)
-        elif "S16" in mods:
-            narrow_ty = self.ir.IntType(16); is_signed = True
-        use_narrow = narrow_ty is not None and isinstance(dest_ty, self.ir.IntType)
-        pointee_ty = narrow_ty if use_narrow else dest_ty
+        narrow_ty = self._narrow_memory_type(mods)
+        pointee_ty = narrow_ty or dest_ty
 
         addr = IRBuilder.gep(self.LocalMem, [self.ir.Constant(self.ir.IntType(32), 0), addr], "ldl_local_addr")
         addr = IRBuilder.bitcast(addr, self.ir.PointerType(pointee_ty), "ldl_local_addr_cast")
         val = IRBuilder.load(addr, "ldl", typ=pointee_ty)
-        if use_narrow and dest_ty != narrow_ty:
-            if is_signed:
-                val = IRBuilder.sext(val, dest_ty, "ldl_sext")
-            else:
-                val = IRBuilder.zext(val, dest_ty, "ldl_zext")
+        if narrow_ty:
+            val = self._extend_narrow_register(IRBuilder, val, mods, "ldl")
         self._set_val(IRBuilder, IRRegs, dest, val)
 
 
@@ -2968,13 +2933,9 @@ class NVVMLifter(Lifter):
 
         # Narrow-width modifiers: STL.U8/S8/U16/S16 — see lift_stg.
         mods = [tok.upper() for tok in Inst.opcodes[1:]]
-        narrow_ty = None
-        if "U8" in mods or "S8" in mods:
-            narrow_ty = self.ir.IntType(8)
-        elif "U16" in mods or "S16" in mods:
-            narrow_ty = self.ir.IntType(16)
-        if narrow_ty is not None and isinstance(v.type, self.ir.IntType) and v.type.width > narrow_ty.width:
-            v = IRBuilder.trunc(v, narrow_ty, "stl_trunc")
+        narrow_ty = self._narrow_memory_type(mods)
+        if narrow_ty:
+            v = self._insert_type_cast_if_needed(IRBuilder, v, narrow_ty, "stl")
 
         addr = IRBuilder.gep(self.LocalMem, [self.ir.Constant(self.ir.IntType(32), 0), addr], "stl_local_addr")
         addr = IRBuilder.bitcast(addr, self.ir.PointerType(v.type), "stl_local_addr_cast")
