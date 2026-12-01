@@ -16,7 +16,7 @@ _LEGACY_ISAS = {'sm_35', 'sm_52'}
 _MODERN_ISAS = {
     'sm_70', 'sm_70a', 'sm_75', 'sm_80', 'sm_80a', 'sm_86', 'sm_86a',
     'sm_89', 'sm_89a', 'sm_90', 'sm_90a', 'sm_100', 'sm_100a',
-    'sm_120', 'sm_120a',
+    'sm_120', 'sm_120a', 'sm_121',
 }
 
 

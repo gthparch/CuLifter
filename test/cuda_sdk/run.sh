@@ -1,33 +1,58 @@
-#!/bin/bash
-# run.sh — lift-only: disassemble each binary and lift to NVVM IR.
-# Usage: SLIFTER_ROOT=<lifter checkout> [LIFTER=nvvm] bash run.sh
-# The CUDA-13.2 cublas/cudnn cubins need a 13.x disassembler; the bundled
-# lib/tools/cuobjdump (+nvdisasm) supplies it (an old stock cuobjdump aborts with
-# "Support for 'sm_4' has been removed"). The .elf text dumps lift directly.
-set -u
-: "${SLIFTER_ROOT:=$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)}"
+#!/usr/bin/env bash
+# With a directory argument, consume every binary cubin in that directory.
+# Without one, pair the tracked SDK example ELF dumps with their SASS.
+set -euo pipefail
+here=$(cd "$(dirname "$0")" && pwd)
+: "${SLIFTER_ROOT:=$(cd "$here/../.." && pwd)}"
 : "${LIFTER:=nvvm}"
-HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
-# Reuse the shared cuobjdump resolver (prefers bundled lib/tools/cuobjdump).
-source "$HERE/../common/run_common.sh"
-n=0; ok=0
+source "$here/../common/run_common.sh"
 shopt -s nullglob
-for bin in "$HERE"/cubins/*.cubin "$HERE"/elf/*.elf; do
-    [ -f "$bin" ] || continue
-    n=$((n+1)); base=$(basename "$bin"); sass="$HERE/${base}.sass"
-    if [[ "$bin" == *.cubin ]]; then
-        "$CUOBJDUMP" --dump-sass "$bin" > "$sass" 2>"$sass.err" || {
-            echo "[DISASM-FAIL] $base: $(tail -1 "$sass.err")"; continue; }
-        [ -s "$sass" ] || { echo "[DISASM-EMPTY] $base"; continue; }
-        inp=("$sass" "$bin")
+if (( $# == 1 )) && [[ -d $1 ]]; then
+    inputs=("$1"/*.cubin)
+elif (( $# )); then
+    inputs=("$@")
+else
+    inputs=("$here"/cubins/*.cubin "$here"/elf/*.elf)
+fi
+(( ${#inputs[@]} )) || { echo "No SDK inputs found" >&2; exit 1; }
+dest=${CUDA_SDK_RESULTS:-$(mktemp -d)}
+mkdir -p "$dest"
+echo "Results: $(realpath "$dest")"
+lift() (
+    set -e
+    input=$1
+    base=$(basename "$input")
+    out=$(mktemp -d "$dest/$base.XXXXXXXX")
+    echo "$out" > "$dest/$base.latest"
+    exec >"$out/lift.log" 2>&1
+    set -x
+    if [[ $input == *.cubin ]]; then
+        sass="$out/input.sass"
+        "$CUOBJDUMP" --dump-sass "$input" > "$sass"
     else
-        inp=("$bin")   # .elf text dumps lift as a single input
+        name=${base%_sm90.elf}
+        sass="$SLIFTER_ROOT/test/cuobjdump/$name/${base%.elf}.sass"
     fi
-    if python "$SLIFTER_ROOT/main.py" -i "${inp[@]}" -o "$HERE/${base}" --lifter "$LIFTER" \
-            >"$HERE/${base}.lift.log" 2>&1; then
-        echo "[lift OK] $base"; ok=$((ok+1))
+    python "$SLIFTER_ROOT/main.py" -i "$sass" "$input" -o "$out/module" --lifter "$LIFTER"
+    "${LLVM_AS:-llvm-as}" "$out/module.ll" -o "$out/module.bc"
+    "${OPT:-opt}" -passes=verify -disable-output "$out/module.bc"
+    python "$here/check_definitions.py" "$sass" "$out/module.ll" "$LIFTER"
+)
+ok=0
+for input in "${inputs[@]}"; do
+    # Do not put the subshell in an if condition: Bash suppresses errexit
+    # in all commands of a function used as a conditional.
+    set +e
+    lift "$input"
+    rc=$?
+    set -e
+    base=$(basename "$input")
+    if (( rc == 0 )); then
+        echo "[lift OK] $base $(tail -1 "$(cat "$dest/$base.latest")/lift.log")"
+        ((++ok))
     else
-        echo "[LIFT-FAIL] $base: $(tail -1 "$HERE/${base}.lift.log")"
+        echo "[LIFT-FAIL] $base rc=$rc $(cat "$dest/$base.latest")/lift.log" >&2
     fi
 done
-echo "----- $(basename "$HERE"): $ok/$n lifted -----"
+echo "$ok/${#inputs[@]} lifted and verified"
+((ok == ${#inputs[@]}))

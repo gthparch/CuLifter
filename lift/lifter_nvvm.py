@@ -434,7 +434,7 @@ class NVVMLifter(Lifter):
             # Gated to sm_90+: earlier ISAs have no reserved region /
             # cluster window and their suites were validated sized.
             isa = getattr(module, "isa", "") or ""
-            if not isa.startswith(("sm_90", "sm_100", "sm_120")):
+            if not isa.startswith(("sm_90", "sm_100", "sm_120", "sm_121")):
                 return False
             if self._module_uses_shared(module):
                 self._dyn_window_base = 1024
@@ -1610,7 +1610,7 @@ class NVVMLifter(Lifter):
            keep the original raw-offset semantics unchanged.
         """
         i64 = self.ir.IntType(64)
-        if self.sir_module.isa.startswith(("sm_90", "sm_100", "sm_120")):
+        if self.sir_module.isa.startswith(("sm_90", "sm_100", "sm_120", "sm_121")):
             # Keep the three inputs together across target retargeting. PTX and
             # Vortex have different generic address encodings for peer shared memory.
             shared = builder.bitcast(self.SharedMem, self.ir.PointerType(self.ir.IntType(8), 3))
@@ -2320,7 +2320,7 @@ class NVVMLifter(Lifter):
             base = IRBuilder.and_(
                 base, self.ir.Constant(i64, 0x00FFFFFF), tag + "_lo_norank")
         word = IRBuilder.trunc(base, self.ir.IntType(32), tag)
-        if self.sir_module.isa.startswith(("sm_90", "sm_100", "sm_120")):
+        if self.sir_module.isa.startswith(("sm_90", "sm_100", "sm_120", "sm_121")):
             return self._shared_window_call(IRBuilder, "hi" if want_hi else "lo", [word], word.type, tag)
         return word
 
@@ -3635,7 +3635,7 @@ class NVVMLifter(Lifter):
         else:
             elem_ty = self.ir.IntType(32)
 
-        space = 0 if self.sir_module.isa.startswith(("sm_90", "sm_100", "sm_120")) else 1
+        space = 0 if self.sir_module.isa.startswith(("sm_90", "sm_100", "sm_120", "sm_121")) else 1
         ptr = _as_pointer(addr_val, elem_ty, "red_ptr", addrspace=space)
         src_val = self._insert_type_cast_if_needed(IRBuilder, src_val, elem_ty, "red_val")
 
@@ -3705,7 +3705,7 @@ class NVVMLifter(Lifter):
         
         # ATOM is the generic-address opcode. ATOMG and ATOMS have their own
         # lifters. A Hopper shared-window address can survive spills before use.
-        generic_window = self.sir_module.isa.startswith(("sm_90", "sm_100", "sm_120"))
+        generic_window = self.sir_module.isa.startswith(("sm_90", "sm_100", "sm_120", "sm_121"))
         space = 0 if generic_window else 1
         if data_type is None and (generic_window or self.sir_module.isa.startswith(("sm_80", "sm_86", "sm_89"))):
             data_type = "U32"  # ptxas spells .add.u32 as ATOM.E.ADD, .add.f32 explicitly as .F32

@@ -39,7 +39,7 @@ class SaSSParser:
             self.parser = SaSSParser_SM75(isa, file, elf)
         elif isa == "sm_100" or isa == "sm_100a":
             self.parser = SaSSParser_SM75(isa, file, elf)
-        elif isa == "sm_120" or isa == "sm_120a":
+        elif isa in ("sm_120", "sm_120a", "sm_121"):
             self.parser = SaSSParser_SM75(isa, file, elf)
         else:
             raise InvalidISAException
@@ -56,7 +56,8 @@ class SaSSParser:
 
         if "NVBit (NVidia Binary Instrumentation Tool" in file or "inspecting " in file:
             self.is_nvbit = True
-            return "sm_75"
+            sm = getattr(self.elf, "sm", None)
+            return f"sm_{sm}" if sm else "sm_75"
 
         if ".nv.info" in file and ".text." in file:
             self.is_nvdisasm = True
@@ -79,7 +80,7 @@ class SaSSParser:
         for line in file.splitlines():
             fields = line.split()
             if len(fields) == 2 and fields[0] == ".target" and fields[1] in (
-                    "sm_100", "sm_100a", "sm_120", "sm_120a"):
+                    "sm_100", "sm_100a", "sm_120", "sm_120a", "sm_121"):
                 return fields[1]
         for line in file.split('\n'):
             if "EF_CUDA_SM" in line:

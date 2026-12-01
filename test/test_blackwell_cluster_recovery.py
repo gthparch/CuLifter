@@ -69,7 +69,8 @@ def toolkit():
 
 def assemble(tmp_path, arch, body, declarations=""):
     ptx = tmp_path / "input.ptx"
-    ptx.write_text(f""".version 8.7
+    ptx_version = "9.0" if arch == "sm_121" else "8.7"
+    ptx.write_text(f""".version {ptx_version}
 .target {arch}
 .address_size 64
 {declarations}
@@ -102,7 +103,8 @@ def lift(sass, cubin):
 
 
 def reassemble(compiled, arch, tmp_path):
-    machine = llvm.Target.from_triple(compiled.triple).create_target_machine(cpu=arch, features="+ptx87")
+    ptx_feature = "+ptx90" if arch == "sm_121" else "+ptx87"
+    machine = llvm.Target.from_triple(compiled.triple).create_target_machine(cpu=arch, features=ptx_feature)
     ptx = tmp_path / "recovered.ptx"
     ptx.write_text(machine.emit_assembly(compiled))
     cubin = ptx.with_suffix(".cubin")
@@ -176,8 +178,10 @@ def test_cancel_election_and_shared_addresses(toolkit, tmp_path, arch, multicast
         assert text.count("call i1 @llvm.nvvm.vote.any.sync") == 1
 
 
-@pytest.mark.parametrize("arch", TARGETS)
+@pytest.mark.parametrize("arch", (*TARGETS, "sm_121"))
 def test_blackwell_launch_descriptor_dimensions(toolkit, tmp_path, arch):
+    if arch == "sm_121" and "sm_121" not in subprocess.check_output(["ptxas", "--help"], text=True):
+        pytest.skip("requires SM121-capable ptxas")
     names = [f"{kind}.{axis}" for kind in ("nctaid", "ntid") for axis in "xyz"]
     body = " ".join(f"mov.u32 v,%{name}; st.global.u32 [out+{i * 4}],v;" for i, name in enumerate(names))
     binary = assemble(tmp_path, arch, body)

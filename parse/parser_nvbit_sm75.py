@@ -1,9 +1,7 @@
 import re
 
-from sir.basicblock import BasicBlock
 from sir.function import Function
 from sir.instruction import Instruction
-from sir.operand import Operand
 
 from parse.parser_base import SaSSParserBase
 
@@ -36,7 +34,7 @@ class SaSSParser_NVBit_SM75(SaSSParserBase):
                 if not (last_inst.is_exit() or last_inst.is_return() or last_inst.is_branch()):
                     new_id = f"{int(last_inst.id, 16) + 1:04x}"
                     insts.append(Instruction(new_id, ["EXIT"], [], None, None))
-                curr_func.blocks = self._create_cfg(insts)
+                curr_func.instructions = insts
                 funcs.append(curr_func)
             curr_func = None
             insts = []
@@ -128,160 +126,6 @@ class SaSSParser_NVBit_SM75(SaSSParserBase):
             operand_str,
         )
         return operand_str
-
-    def _create_cfg(self, insts):
-        addr_set  = {int(inst.id, 16) for inst in insts}
-        addr_list = sorted(addr_set)
-
-        def _align_up_to_inst(addr_hex):
-            addr = int(addr_hex, 16)
-            max_addr = addr_list[-1]
-
-            while addr not in addr_set and addr <= max_addr:
-                addr += 0x8
-            return addr
-
-        for inst in insts:
-            if inst.is_branch():
-                target_addr = _align_up_to_inst(inst.operands[-1].name.zfill(4))
-                inst.operands[0].name = format(target_addr, '04x')
-                inst.operands[0].immediate_value = target_addr
-
-        leaders = set()
-        predicated_leaders = set()
-        curr_pred = None
-        for i, inst in enumerate(insts):
-            if inst.is_return() or inst.is_exit():
-                if i + 1 < len(insts):
-                    leaders.add(insts[i + 1].id)
-            if inst.is_branch():
-                leaders.add(inst.operands[0].name.zfill(4))
-            if curr_pred != inst.pflag:
-                leaders.add(inst.id)
-                if inst.predicated():
-                    predicated_leaders.add(inst.id)
-                curr_pred = inst.pflag
-
-        blocks = []
-        block_insts = []
-        pflag = None
-        prev_block = None
-        next_block = {}
-        block_by_addr = {}
-        predicated_blocks = set()
-
-        for inst in insts:
-            if inst.id in leaders:
-                if block_insts:
-                    block_id = f"{int(block_insts[0].id, 16):04X}"
-                    predicated_block = False
-                    if block_insts[0].id in predicated_leaders:
-                        predicated_block = True
-                        pbra_inst = Instruction(
-                            id=f"{int(block_insts[0].id, 16):04X}",
-                            opcodes=["PBRA"],
-                            operands=[block_insts[0].pflag.clone()],
-                            parentBB=None,
-                            pflag=None
-                        )
-                        pbra_inst.inst_content = f"PBRA {block_insts[0].pflag.name}"
-                        block_insts.insert(0, pbra_inst)
-                        block_insts[1].id = f"{int(block_insts[0].id, 16)+1:04X}"
-                        for pred_inst in block_insts:
-                            pred_inst.pflag = None
-
-                    block = BasicBlock(block_id, pflag, block_insts)
-                    blocks.append(block)
-
-                    if prev_block:
-                        next_block[prev_block] = block
-                    prev_block = block
-
-                    block_by_addr[block.addr_content] = block
-
-                    if predicated_block:
-                        predicated_blocks.add(block)
-
-                block_insts = [inst]
-            else:
-                block_insts.append(inst)
-
-        if block_insts:
-            block_id = f"{int(block_insts[0].id, 16):04X}"
-            block = BasicBlock(block_id, pflag, block_insts)
-            blocks.append(block)
-            if prev_block:
-                next_block[prev_block] = block
-            block_by_addr[block.addr_content] = block
-
-        for idx in range(len(blocks) - 1):
-            if blocks[idx] not in next_block:
-                next_block[blocks[idx]] = blocks[idx + 1]
-
-        for block in blocks:
-            terminator = block.get_terminator()
-
-            if not terminator:
-                successor = next_block.get(block)
-                if not successor:
-                    continue
-                dest_op = Operand.from_immediate(successor.addr_content, int(successor.addr_content, 16))
-                new_inst = Instruction(
-                    id=f"{int(block.instructions[-1].id, 16)+1:04X}",
-                    opcodes=["BRA"],
-                    operands=[dest_op]
-                )
-                block.instructions.append(new_inst)
-
-                block.add_succ(successor)
-                successor.add_pred(block)
-            elif terminator.is_branch():
-                dest_op = terminator.get_uses()[0]
-                successor = block_by_addr[dest_op.name]
-                block.add_succ(successor)
-                successor.add_pred(block)
-            elif terminator.is_return() or terminator.is_exit():
-                pass
-            else:
-                raise Exception("Unrecognized terminator")
-
-        insert_block = {}
-        for block in predicated_blocks:
-            pbra_inst = block.instructions[0]
-            new_block_insts = block.instructions[1:]
-            new_block = BasicBlock(new_block_insts[0].id, None, new_block_insts)
-            block.instructions = [pbra_inst]
-
-            insert_block[block] = new_block
-            block_by_addr[new_block.addr_content] = new_block
-
-            new_block.succs = block.succs
-            block.succs = []
-            for succ in new_block.succs:
-                succ.preds.remove(block)
-                succ.add_pred(new_block)
-
-            new_block.add_pred(block)
-            block.add_succ(new_block)
-
-            false_block = next_block.get(block)
-            if false_block:
-                block.add_succ(false_block)
-                false_block.add_pred(block)
-                pbra_inst.operands.append(Operand.from_immediate(new_block.addr_content, int(new_block.addr_content, 16)))
-                pbra_inst.operands.append(Operand.from_immediate(false_block.addr_content, int(false_block.addr_content, 16)))
-
-        final_blocks = []
-        for block in blocks:
-            final_blocks.append(block)
-            if block in insert_block:
-                final_blocks.append(insert_block[block])
-
-        for block in final_blocks:
-            for inst in block.instructions:
-                inst.parent = block
-
-        return final_blocks
 
     def _normalize_mem_operands(self, operand_str):
         operand_str = re.sub(
