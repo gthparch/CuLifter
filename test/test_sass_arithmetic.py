@@ -61,6 +61,16 @@ def float_bits(value):
     return int.from_bytes(struct.pack("<f", value), "little")
 
 
+@pytest.mark.parametrize("backend", [CpuLifter, NVVMLifter])
+@pytest.mark.parametrize("discard", ["", "PT, PT, "])
+def test_vimnmx_uses_register_sources_after_discarded_predicates(backend, discard):
+    lines = [f"VIMNMX R6, {discard}R4, UR7, PT",
+             f"VIMNMX R8, {discard}R4, UR7, !PT"]
+    check_registers(lines, ["R4", "UR7"], ["R6", "R8"],
+                    [([64, 512], [64, 512]), ([64, 3], [3, 64]),
+                     ([0xffffffff, 4], [0xffffffff, 4])], backend)
+
+
 def test_ffma2_swizzle_negation_and_overlapping_accumulator():
     lines = [
         "FFMA2 R10, R9.F32, R4.F32x2.HI_LO, R6.F32x2.HI_LO",

@@ -136,6 +136,12 @@ class Instruction:
         elif self.opcodes[0] == "ELECT":
             self.use_op_start_idx = 2
 
+        elif (self.opcodes[0] in ("VIMNMX", "UVIMNMX") and len(self.operands) == 6
+              and all(op.is_pt for op in self.operands[1:3])):
+            # Blackwell prints both discarded predicate outputs before the
+            # integer sources, e.g. VIMNMX R4, PT, PT, R4, UR7, PT.
+            self.use_op_start_idx = 3
+
         elif self.opcodes[0] in ("IADD3", "UIADD3"):
             # PT/UPT discards a carry output but still occupies its operand slot.
             for op in self.operands[1:3]:
