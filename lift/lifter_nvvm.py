@@ -4304,8 +4304,6 @@ class NVVMLifter(Lifter):
         shape, accum = Inst.wgmma_shape_accum()
         if sparse and (opc[1] != "SP" or not re.fullmatch(r"64x\d+x(16|32|64)", shape)):
             raise UnsupportedInstructionException(f"Unsupported sparse WGMMA shape: {Inst}")
-        if integer and not sparse:
-            raise UnsupportedInstructionException(f"Dense IGMMA is not supported by the NVVM lifter: {Inst}")
         if not shape:
             shape = "64x8x16"
         parts = shape.split("x")
@@ -4334,7 +4332,8 @@ class NVVMLifter(Lifter):
         # (57_hopper_grouped: QGMMA.64x128x32.F32.E4M3.E5M2 — A=e4m3,
         # B=e5m2); collect in order.
         tys = []
-        type_tokens = opc[(3 if integer else 4 if sparse else 3):]
+        shape_end = 3 if sparse else 2
+        type_tokens = opc[shape_end if integer else shape_end + 1:]
         saturate = integer and type_tokens[-1:] == ["SAT"]
         if saturate:
             type_tokens = type_tokens[:-1]
@@ -4365,6 +4364,11 @@ class NVVMLifter(Lifter):
                           len(type_tokens) == 2 and all(t in ("S8", "U8") for t in type_tokens))
             if n_dim < 8 or n_dim > 256 or n_dim % 8 or not (half_inputs or tf32_inputs or fp8_inputs or int_inputs):
                 raise UnsupportedInstructionException(f"Unsupported sparse WGMMA datatype or shape: {Inst}")
+        elif integer:
+            if (not re.fullmatch(r"64x\d+x32", shape) or n_dim < 8 or n_dim > 256 or
+                    n_dim % (8 if n_dim <= 32 else 16) or
+                    len(type_tokens) != 2 or any(t not in ("S8", "U8") for t in type_tokens)):
+                raise UnsupportedInstructionException(f"Unsupported dense integer WGMMA shape or types: {Inst}")
         elif not accum.startswith("F32"):
             raise UnsupportedInstructionException(
                 f"WGMMA accumulator {accum} not supported on nvvm yet: {opc}")
@@ -4473,9 +4477,10 @@ class NVVMLifter(Lifter):
                 selector = 0
             if metadata is None or selector not in ((0, 1) if has_selector else (0,)):
                 raise UnsupportedInstructionException(f"Missing or unsupported sparse WGMMA metadata/selector: {Inst}")
+        if sparse or integer:
             for pred in (u for u in uses if u.is_predicate_reg or u.is_pt):
                 if not pred.is_pt:
-                    raise UnsupportedInstructionException(f"Unsupported sparse WGMMA scale-D predicate: {Inst}")
+                    raise UnsupportedInstructionException(f"Unsupported WGMMA scale-D predicate: {Inst}")
                 if pred.is_not_reg:
                     scale_d = 0
 
@@ -4486,7 +4491,7 @@ class NVVMLifter(Lifter):
         scale_a = -1 if neg_a else 1
         scale_b = -1 if ".negB" in dname else 1
         if integer and (scale_a != 1 or scale_b != 1 or t_a or t_b):
-            raise UnsupportedInstructionException(f"Unexpected scale or transpose in integer sparse WGMMA: {Inst}")
+            raise UnsupportedInstructionException(f"Unexpected scale or transpose in integer WGMMA: {Inst}")
 
         regs = "{" + ",".join(f"${i}" for i in range(d_count)) + "}"
         constraints = ["=f" if accum == "F32" else "=r"] * d_count
