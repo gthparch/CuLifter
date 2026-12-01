@@ -69,7 +69,7 @@ def toolkit():
 
 def assemble(tmp_path, arch, body, declarations=""):
     ptx = tmp_path / "input.ptx"
-    ptx_version = "9.0" if arch == "sm_121" else "8.7"
+    ptx_version = "8.8" if arch == "sm_121" else "8.7"
     ptx.write_text(f""".version {ptx_version}
 .target {arch}
 .address_size 64
@@ -103,7 +103,7 @@ def lift(sass, cubin):
 
 
 def reassemble(compiled, arch, tmp_path):
-    ptx_feature = "+ptx90" if arch == "sm_121" else "+ptx87"
+    ptx_feature = "+ptx88" if arch == "sm_121" else "+ptx87"
     machine = llvm.Target.from_triple(compiled.triple).create_target_machine(cpu=arch, features=ptx_feature)
     ptx = tmp_path / "recovered.ptx"
     ptx.write_text(machine.emit_assembly(compiled))
@@ -377,6 +377,29 @@ def test_cuda129_guarded_paired_tmem_a(old, new):
         assert not any(i.opcodes[0] == "UTCATOMSWS" for i in func.instructions)
 
 
+@pytest.mark.parametrize("old,new", [
+    ("", ""),
+    ("ULEA UR6, UR5, UR4, 0x18", "ULEA UR6, UR5, UR4, 0x17"),
+    ("ULEA UR6, UR5, UR4, 0x18", "ULEA UR6, UR4, UR5, 0x18"),
+    ("LDS R7, [UR6+0x14]", "LDS R7, [UR6+0x18]"),
+])
+def test_cuda132_paired_release_base(old, new):
+    # ptxas 13.2.78 output from assemble(..., paired_lifecycle(512)).
+    source = (Path(__file__).parent / "sm100_optest/column_pair_132.sass").read_text()
+    if old:
+        assert source.count(old) == 1
+        source = source.replace(old, new)
+    func, = Module("pair", SaSSParser(source, None)).functions
+    recover_tmem_pair(func)
+    ops = [i.opcodes[0] for i in func.instructions]
+    if old:
+        assert "TMEMFREE2" not in ops
+        assert "UTCATOMSWS" in ops
+    else:
+        assert ops.count("TMEMALLOC2") == ops.count("TMEMFREE2") == 1
+        assert "UTCATOMSWS" not in ops
+
+
 @pytest.mark.parametrize("before,reload,dead", [
     ("NOP", "LDS R2, [UR11+0x2408]", True),
     ("NOP", "@P0 LDS R2, [UR11+0x2408]", False),
@@ -538,7 +561,8 @@ def test_simx_cpu_comparison(toolkit, tmp_path, arch, case):
     compiled = lift(disassemble(binary), binary)
 
     # lift.mk links the host runtime relative to the example directory.
-    (tmp_path / "build").symlink_to(examples.parent / "build", target_is_directory=True)
+    runtime_build = Path(os.environ.get("CUPBOP_BUILD_DIR", examples.parent / "build")).resolve(strict=True)
+    (tmp_path / "build").symlink_to(runtime_build, target_is_directory=True)
     work = tmp_path / "examples" / "probe"
     work.mkdir(parents=True)
     source = Path(__file__).parent / "sm100_optest/cluster_recovery_simx.cu"

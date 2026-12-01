@@ -64,15 +64,16 @@ def _patterns():
             parity, election = lines[middle:middle + 2]
             observed[middle:middle + 2] = [election, parity, "KEEP LDCU.64 UR99, c[0x0][0x358]"]
             patterns.append(observed)
-    for form in ("single", "multi", "dynamic", "static_single", "static_multi", "static_dynamic"):
-        lines = _read_lines("129_" + form)
-        patterns.append(lines)
-        if form in ("single", "multi"):
-            # The compiler may schedule a consumer's descriptor load before
-            # the guardrail test. Keep the value live across the collective.
-            observed = lines.copy()
-            observed.insert(3, "KEEP LDCU.64 UR99, c[0x0][0x358]")
-            patterns.append(observed)
+    for version in ("129", "132"):
+        for form in ("single", "multi", "dynamic", "static_single", "static_multi", "static_dynamic"):
+            lines = _read_lines(version + "_" + form)
+            patterns.append(lines)
+            if form in ("single", "multi"):
+                # The compiler may schedule a consumer's descriptor load before
+                # the guardrail test. Keep the value live across the collective.
+                observed = lines.copy()
+                observed.insert(3, "KEEP LDCU.64 UR99, c[0x0][0x358]")
+                patterns.append(observed)
     return [_compile(lines) for lines in patterns]
 
 
@@ -81,9 +82,9 @@ def _release_pattern(single):
     return _compile(_read_lines("free_single" if single else "free_multi"))
 
 
-@lru_cache(maxsize=2)
-def _release_129(single):
-    return _compile(_read_lines("129_free_single" if single else "129_free_multi"))
+@lru_cache(maxsize=4)
+def _release_guarded(version, single):
+    return _compile(_read_lines(f"{version}_free_{'single' if single else 'multi'}"))
 
 
 def _source(inst):
@@ -217,7 +218,7 @@ def _single_entry(instructions, start, matched, by_pc):
     return True
 
 
-_CONSUMER_OPS = {"LDC", "LDCU", "LDS", "STG", "STS", "MOV", "IMAD", "NOP", "S2R", "S2UR", "LEA", "ULEA"}
+_CONSUMER_OPS = {"LDC", "LDCU", "LDS", "STG", "STS", "MOV", "IMAD", "NOP", "S2R", "S2UR", "LEA", "ULEA", "UMOV"}
 
 
 def _scratch_dead(instructions, matched, keep, join, release):
@@ -253,6 +254,7 @@ def _paired_release(insts, join, by_pc, bindings, dst, columns):
     if not columns.is_immediate or not dst.is_const_mem:
         return
     guardrail = "@alloc_trap" in bindings
+    uniform_base = "@permit_trap_132" in bindings
     writers = {}
     for i in range(join + 1, len(insts)):
         inst = insts[i]
@@ -268,7 +270,10 @@ def _paired_release(insts, join, by_pc, bindings, dst, columns):
         return
 
     ncols = columns.immediate_value
-    pattern = (_release_129(ncols == 32) if guardrail else _release_pattern(ncols == 32))
+    if guardrail or uniform_base:
+        pattern = _release_guarded("129" if guardrail else "132", ncols == 32)
+    else:
+        pattern = _release_pattern(ncols == 32)
     result = _match(pattern, insts, i, by_pc)
     if result is None:
         return
@@ -282,6 +287,24 @@ def _paired_release(insts, join, by_pc, bindings, dst, columns):
         rank_writer = writers.get(regs["UR5"])
         if rank_writer is None or _tokens(_source(insts[rank_writer])) != _tokens("S2UR " + regs["UR5"] + ",SR_CgaCtaId"):
             return
+    elif uniform_base:
+        # CUDA 13.2 reconstructs the release bitmap's shared address as
+        # (CTA rank << 24) + 0x40 in a uniform register. Verify both inputs
+        # at the ULEA, even when a register is reused later by the consumer.
+        address_writer = writers.get(regs["UR6"])
+        if address_writer is None:
+            return
+        build = insts[address_writer]
+        if build.opcodes != ["ULEA"] or len(build.operands) != 4:
+            return
+        rank, offset = (operand.reg for operand in build.operands[1:3])
+        if _tokens(_source(build)) != _tokens(f"ULEA {regs['UR6']}, {rank}, {offset}, 0x18"):
+            return
+        for reg, expected in ((rank, f"S2UR {rank}, SR_CgaCtaId"), (offset, f"UMOV {offset}, 0x40")):
+            producer = next((p for p in reversed(insts[join + 1:address_writer])
+                             if reg in _registers(p.get_defs())), None)
+            if producer is None or _tokens(_source(producer)) != _tokens(expected):
+                return
     elif regs["R0"] != bindings["R0"] or regs["R0"] in writers:
         return
     mask_register = "R7" if guardrail and ncols == 32 else "R9"
