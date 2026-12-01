@@ -117,6 +117,11 @@ class SaSSParserBase:
         encoding=None,
     ):
         opcodes = opcode_content.split(".")
+        # CUDA disassemblers spell the same FP64 atom DMMA.884 and
+        # DMMA.8x8x4. Register-pair expansion and type analysis need its shape
+        # before lifting; retain opcode_content for the original SASS text.
+        if opcodes[:2] == ["DMMA", "884"]:
+            opcodes[1] = "8x8x4"
 
         operands = []
         for operand_content in operands_content:
