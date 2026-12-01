@@ -388,3 +388,62 @@ def test_generic_atomic_resolves_shared_window(opcode, operation):
     lifted = str(lift_kernel(["LDC.64 R2, c[0x0][0x210]", "MOV R4, 0x1", opcode], 90))
     assert "call i64 @__culifter_shared_window_resolve" in lifted
     assert operation + " ptr " in lifted
+
+
+@pytest.mark.parametrize("scale_setup,uses_unit_mma", [
+    (["MOV R20, 0x7f7f7f7f", "MOV R21, 0x7f7f7f7f"], True),
+    (["MOV R20, 0x7f7f7f7f", "MOV R21, 0x7e7e7e7e"], False),
+    (["LDG.E.64 R20, [R2.64+0x38]"], False),
+])
+def test_qmma_block_scale_preserves_both_ue8m0_operands(scale_setup, uses_unit_mma):
+    ptx = lift_ptx([
+        "LDC.64 R2, c[0x0][0x380]",
+        "LDG.E.128 R8, [R2.64]", "LDG.E.64 R12, [R2.64+0x10]",
+        "LDG.E.128 R16, [R2.64+0x20]", *scale_setup,
+        "QMMA.SF.16832.F32.E4M3.E5M2.E8 R16, R8, R12, R16, R20, R21, URZ",
+        "STG.E.128 [R2.64+0x40], R16",
+    ], 120)
+    if uses_unit_mma:
+        assert "mma.sync.aligned.m16n8k32.row.col.f32.e4m3.e5m2.f32" in ptx
+        assert "block_scale" not in ptx
+    else:
+        scaled = re.search(r"mma\.sync[^;]*\.block_scale[^;]+;", ptx)[0]
+        assert ".f32.e4m3.e5m2.f32.ue8m0" in scaled
+        assert re.search(r", %r\d+, \{0, 0\}, %r\d+, \{0, 0\};", scaled)
+
+
+def test_predicated_overwrite_of_one_qmma_scale_is_not_unity():
+    ptx = lift_ptx([
+        "LDC.64 R2, c[0x0][0x380]", "LDC R6, c[0x0][0x390]",
+        "ISETP.NE.AND P0, PT, R6, RZ, PT",
+        "LDG.E.128 R8, [R2.64]", "LDG.E.64 R12, [R2.64+0x10]",
+        "LDG.E.128 R16, [R2.64+0x20]", "MOV R20, 0x7f7f7f7f",
+        "@P0 MOV R20, 0x80808080", "MOV R21, 0x7f7f7f7f",
+        "QMMA.SF.16832.F32.E4M3.E5M2.E8 R16, R8, R12, R16, R20, R21, URZ",
+        "STG.E.128 [R2.64+0x40], R16",
+    ], 120)
+    assert ".block_scale.scale_vec::1X" in ptx
+
+
+def test_ptxas_zero_selectors_roundtrip_registered_scales(tmp_path):
+    import os
+    import shutil
+    import subprocess
+
+    assembler = os.environ.get("PTXAS") or shutil.which("ptxas")
+    if not assembler or "sm_120a" not in subprocess.check_output([assembler, "--help"], text=True):
+        pytest.skip("requires a ptxas with the original sm_120a instruction")
+    cubin = tmp_path / "probe.cubin"
+    fixture = Path(__file__).with_name("qmma_block_scale.ptx")
+    subprocess.run([assembler, "-arch=sm_120a", fixture, "-o", cubin], check=True)
+    decoder = Path(assembler).resolve().with_name("cuobjdump")
+    sass = subprocess.check_output([decoder, "-sass", cubin], text=True)
+    assert re.search(r"QMMA\.SF\.16832\.F32\.E4M3\.E5M2\.E8[^;]+, URZ\s*;", sass)
+    elf = Elf(cubin)
+    out = io.StringIO()
+    lifter = NVVMLifter(elf)
+    lifter.lift_module(Module("qmma", SaSSParser(sass, elf)), out)
+    assert not lifter.placeholder_log
+    result = llvm.parse_assembly(out.getvalue())
+    result.verify()
+    assert ".block_scale.scale_vec::1X.f32.e4m3.e5m2.f32.ue8m0" in str(result)

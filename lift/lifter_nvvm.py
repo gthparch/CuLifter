@@ -3246,24 +3246,56 @@ class NVVMLifter(Lifter):
         # is false. Preserve that select before the warp-level MMA.
         mods = Inst.opcodes[1:]
         uses = Inst.get_uses()
-        if (len(mods) != 4 or mods[:2] != ["16832", "F32"] or
-                any(t not in ("E4M3", "E5M2") for t in mods[2:]) or
-                len(uses) not in (10, 11) or len(Inst.get_defs()) != 4):
+        scaled = mods[:1] == ["SF"]
+        form = mods[1:-1] if scaled else mods
+        valid_layout = (len(uses) == 13 and mods[-1] == "E8") if scaled else len(uses) in (10, 11)
+        if (len(form) != 4 or form[:2] != ["16832", "F32"] or
+                any(t not in ("E4M3", "E5M2") for t in form[2:]) or
+                len(Inst.get_defs()) != 4 or not valid_layout):
             raise UnsupportedInstructionException(f"Unsupported QMMA form: {Inst.opcodes}")
         i32, f32 = self.ir.IntType(32), self.ir.FloatType()
         types = [i32] * 6 + [f32] * 4
         values = [self._insert_type_cast_if_needed(IRBuilder, _get_val(op, "qmma_input"), ty, "qmma_input")
                   for op, ty in zip(uses, types)]
-        if len(uses) == 11:
+        if not scaled and len(uses) == 11:
             predicate = _get_val(uses[-1], "qmma_use_c")
             for j in range(6, 10):
                 values[j] = IRBuilder.select(predicate, values[j], self.ir.Constant(f32, 0.0))
+        operation = "mma.sync.aligned.m16n8k32.row.col"
+        suffix = ""
+        fragment = "{$0,$1,$2,$3}, {$4,$5,$6,$7}, {$8,$9}, {$10,$11,$12,$13}"
+        constraints = "=f,=f,=f,=f,r,r,r,r,r,r,f,f,f,f"
+        if scaled:
+            selector = _get_val(uses[12], "qmma_selectors")
+            if not isinstance(selector, self.ir.Constant) or selector.constant != 0:
+                raise UnsupportedInstructionException("QMMA.SF requires a recovered scale selector")
+            scales = [self._insert_type_cast_if_needed(IRBuilder, _get_val(op, "qmma_scale"), i32, "scale_bits")
+                      for op in uses[10:12]]
+
+            def all_unit_bytes(op, value):
+                if isinstance(value, self.ir.Constant):
+                    return value.constant == 0x7f7f7f7f
+                if op.prefix or op.suffix:
+                    return False
+                definition = Inst.reaching_defs.get(op)
+                if not definition or definition.pflag or definition.opcodes != ["MOV"]:
+                    return False
+                src = definition.get_uses()
+                return len(src) == 1 and src[0].is_immediate and src[0].immediate_value == 0x7f7f7f7f
+            # Every lane and selectable UE8M0 byte is +1 in this proven case.
+            # Otherwise preserve both physical scale operands in the PTX.
+            if not all(all_unit_bytes(op, val) for op, val in zip(uses[10:12], scales)):
+                operation += ".kind::mxf8f6f4.block_scale.scale_vec::1X"
+                suffix = ".ue8m0"
+                fragment += ", $14, {0, 0}, $15, {0, 0}"
+                types += [i32, i32]
+                values += scales
+                constraints += ",r,r"
         result_type = self.ir.LiteralStructType([f32] * 4)
         asm = self.ir.InlineAsm(
             self.ir.FunctionType(result_type, types),
-            f"mma.sync.aligned.m16n8k32.row.col.f32.{mods[2].lower()}.{mods[3].lower()}.f32 "
-            "{$0,$1,$2,$3}, {$4,$5,$6,$7}, {$8,$9}, {$10,$11,$12,$13};",
-            "=f,=f,=f,=f,r,r,r,r,r,r,f,f,f,f", side_effect=False)
+            f"{operation}.f32.{form[2].lower()}.{form[3].lower()}.f32{suffix} {fragment};",
+            constraints, side_effect=False)
         result = IRBuilder.call(asm, values, "qmma")
         for j, dest in enumerate(Inst.get_defs()):
             self._set_val(IRBuilder, IRRegs, dest, IRBuilder.extract_value(result, j))

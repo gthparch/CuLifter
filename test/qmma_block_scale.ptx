@@ -1,0 +1,19 @@
+.version 8.8
+.target sm_120a
+.address_size 64
+
+.visible .entry probe_zero(.param .u64 buf) {
+.reg .u64 ptr;
+.reg .b32 aa<4>, bb<2>, sa,sb;
+.reg .f32 cc<4>,dd<4>;
+ld.param.u64 ptr,[buf];
+ld.global.v4.b32 {aa0,aa1,aa2,aa3},[ptr];
+ld.global.v2.b32 {bb0,bb1},[ptr+16];
+ld.global.v4.f32 {cc0,cc1,cc2,cc3},[ptr+32];
+ld.global.b32 sa,[ptr+48];
+ld.global.b32 sb,[ptr+52];
+mma.sync.aligned.m16n8k32.row.col.kind::mxf8f6f4.block_scale.scale_vec::1X.f32.e4m3.e5m2.f32.ue8m0
+ {dd0,dd1,dd2,dd3},{aa0,aa1,aa2,aa3},{bb0,bb1},{cc0,cc1,cc2,cc3},sa,{0,0},sb,{0,0};
+st.global.v4.f32 [ptr+64],{dd0,dd1,dd2,dd3};
+ret;
+}

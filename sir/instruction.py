@@ -78,7 +78,8 @@ class Instruction:
                 for op in self.operands[1:])):
             self.use_op_start_idx = 2
 
-        elif self.opcodes[:3] == ["QMMA", "16832", "F32"]:
+        elif (self.opcodes[:3] == ["QMMA", "16832", "F32"] or
+              self.opcodes[:4] == ["QMMA", "SF", "16832", "F32"]):
             self.use_op_start_idx = 4
 
         # HGMMA/WGMMA/QGMMA: warpgroup MMA (SM90)
@@ -827,7 +828,8 @@ class Instruction:
                 expanded += lanes
             self.operands = expanded
 
-        elif self.opcodes[:3] == ["QMMA", "16832", "F32"] and len(self.operands) in (4, 5):
+        elif ((self.opcodes[:3] == ["QMMA", "16832", "F32"] and len(self.operands) in (4, 5)) or
+              (self.opcodes[:4] == ["QMMA", "SF", "16832", "F32"] and len(self.operands) == 7)):
             # Per-lane D/A/B/C register fragments of dense FP8 m16n8k32.
             expanded = []
             for operand, count in zip(self.operands, (4, 4, 2, 4)):
