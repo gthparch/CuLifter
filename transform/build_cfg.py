@@ -211,6 +211,7 @@ class BuildCFG(SaSSTransform):
                     needs_fallthrough = (
                         terminator.pflag is not None
                         or has_pred_operand
+                        or terminator.has_implicit_tid_condition()
                     )
                     if needs_fallthrough and block in next_block:
                         fallthrough_block = next_block[block]

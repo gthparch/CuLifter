@@ -1184,7 +1184,10 @@ class Instruction:
         return self.pflag is not None
 
     def is_conditional_branch(self):
-        return self.is_branch() and self.predicated()
+        return self.is_branch() and (self.predicated() or self.has_implicit_tid_condition())
+
+    def has_implicit_tid_condition(self):
+        return self.opcodes in (["BRA", "U", "NOT_TID0"], ["BRA", "U", "TID0"])
 
     def in_cond_path(self):
         return self.predicated()

@@ -153,7 +153,7 @@ class CFGSimplify(SaSSTransform):
         inst = effective_insts[0]
         if not inst.opcodes or inst.opcodes[0] != "BRA":
             return False
-        if inst.predicated() or inst.is_indirect_branch():
+        if inst.is_conditional_branch() or inst.is_indirect_branch():
             return False
         # BRA with a predicate register operand (e.g. BRA P1, target from
         # @!P0 BRA P1, target after pflag stripping) is conditional, not a trampoline.

@@ -2178,9 +2178,7 @@ class Lifter:
         if target_bb is None:
             raise Exception(f"Cannot resolve BRA target: {uses[-1]}")
 
-        if has_pred_operand:
-            # Conditional branch: BRA Pred, target
-            cond = self._branch_predicate(Inst, IRBuilder, _get_val)
+        if has_pred_operand or Inst.has_implicit_tid_condition():
             # Find fall-through block (the other successor)
             fall_bb = None
             if Inst.parent and getattr(Inst.parent, "succs", None):
@@ -2192,6 +2190,24 @@ class Lifter:
                 # No fallthrough — treat as unconditional
                 IRBuilder.branch(block_map[target_bb])
             else:
+                if Inst.has_implicit_tid_condition():
+                    # nvdisasm's CFG gives this control both a taken edge and
+                    # a fallthrough, even without a predicate operand. Preserve
+                    # the two paths and report the unresolved hardware condition.
+                    spelling = ".".join(Inst.opcodes)
+                    name = "sass_unsupported_" + spelling.lower().replace(".", "_")
+                    fn = self.llvm_module.globals.get(name)
+                    if fn is None:
+                        ty = self.ir.IntType(1)
+                        fn = self.ir.Function(self.llvm_module, self.ir.FunctionType(ty, []), name)
+                        fn.linkage = "weak"
+                        body = self.ir.IRBuilder(fn.append_basic_block("entry"))
+                        body.ret(self.ir.Constant(ty, self.ir.Undefined))
+                    cond = IRBuilder.call(fn, [], "unresolved_branch_condition")
+                    self.placeholder_log.append(dict(opcode=spelling, opcodes=list(Inst.opcodes), inst_id=Inst.id,
+                                                     function=self.curr_function.name, error="unresolved implicit thread condition"))
+                else:
+                    cond = self._branch_predicate(Inst, IRBuilder, _get_val)
                 IRBuilder.cbranch(cond, block_map[target_bb], block_map[fall_bb])
         else:
             IRBuilder.branch(block_map[target_bb])
