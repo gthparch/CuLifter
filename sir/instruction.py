@@ -100,7 +100,7 @@ class Instruction:
 
         # DMMA.<shape> D, A, B, C — F64 tensor-core MMA.
         # Per-thread D f64 count (= def pair-operands after expansion):
-        # m8n8k4 → 2; m16n8k8/m16n8k16 → 4.
+        # m8n8k4 has two outputs and all m16n8 shapes have four.
         elif len(self.opcodes) > 1 and self.opcodes[0] == "DMMA":
             self.use_op_start_idx = 2 if self.opcodes[1] == "8x8x4" else 4
 
@@ -870,6 +870,7 @@ class Instruction:
         # DMMA.<shape> D, A, B, C — F64 tensor-core MMA
         # Per-thread f64 fragment counts (PTX mma.sync .f64 / cute MMA_Traits):
         #   m8n8k4   → D2 A1 B1 C2
+        #   m16n8k4  → D4 A2 B1 C4
         #   m16n8k8  → D4 A4 B2 C4
         #   m16n8k16 → D4 A8 B4 C4
         # Each f64 is a register pair (2×r32). Expand to N separate reg-pair
@@ -881,6 +882,8 @@ class Instruction:
                 d_pairs, a_pairs, b_pairs, c_pairs = 4, 8, 4, 4
             elif _dmma_shape == "16x8x8":
                 d_pairs, a_pairs, b_pairs, c_pairs = 4, 4, 2, 4
+            elif _dmma_shape == "16x8x4":
+                d_pairs, a_pairs, b_pairs, c_pairs = 4, 2, 1, 4
             else:  # 8x8x4
                 d_pairs, a_pairs, b_pairs, c_pairs = 2, 1, 1, 2
 

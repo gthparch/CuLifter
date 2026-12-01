@@ -1057,14 +1057,14 @@ class NVVMLifter(Lifter):
                 self.llvm_module, func_ty,
                 "llvm.nvvm.mma.m8n8k4.row.col.f64",
             )
-        elif name == "dmma16816f64":
-            # SM90 m16n8k16 f64 MMA (DMMA.16x8x16, dgemm mainloop).
-            # A:8 + B:4 + C:4 = 16 f64 -> {f64 x 4}.
+        elif name in ("dmma1684f64", "dmma1688f64", "dmma16816f64"):
+            # Each lane supplies M*K/32 A values, N*K/32 B values and four C values.
+            k = {"dmma1684f64": 4, "dmma1688f64": 8, "dmma16816f64": 16}[name]
             output_ty = ir.LiteralStructType([f64] * 4)
-            func_ty = ir.FunctionType(output_ty, [f64] * 16, False)
+            func_ty = ir.FunctionType(output_ty, [f64] * (3 * k // 4 + 4), False)
             func = ir.Function(
                 self.llvm_module, func_ty,
-                "llvm.nvvm.mma.m16n8k16.row.col.f64",
+                f"llvm.nvvm.mma.m16n8k{k}.row.col.f64",
             )
         elif name.startswith("imma_"):
             # imma_m8n8k16_s8 -> llvm.nvvm.mma.m8n8k16.row.col.s8
@@ -3184,8 +3184,9 @@ class NVVMLifter(Lifter):
 
         if shape == "8x8x4":
             iname, n_use, n_def = "dmma884f64", 4, 2
-        elif shape == "16x8x16":
-            iname, n_use, n_def = "dmma16816f64", 16, 4
+        elif shape in ("16x8x4", "16x8x8", "16x8x16"):
+            k = int(shape.rsplit("x", 1)[1])
+            iname, n_use, n_def = f"dmma168{k}f64", 3 * k // 4 + 4, 4
         else:
             raise UnsupportedInstructionException(f"Unsupported DMMA shape: {shape}")
 

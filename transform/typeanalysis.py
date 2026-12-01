@@ -461,6 +461,7 @@ class TypeAnalysis(SaSSTransform):
             # m16n8k8:  4 D defs, 4 A + 2 B + 4 C uses.
             # m16n8k16: 4 D defs, 8 A + 4 B + 4 C uses.
             "DMMA.8x8x4": [[FLOAT64] * 2, [FLOAT64] * 4],
+            "DMMA.16x8x4": [[FLOAT64] * 4, [FLOAT64] * 7],
             "DMMA.16x8x8": [[FLOAT64] * 4, [FLOAT64] * 10],
             "DMMA.16x8x16": [[FLOAT64] * 4, [FLOAT64] * 16],
 
