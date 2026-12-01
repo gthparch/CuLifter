@@ -812,12 +812,16 @@ class NVVMLifter(Lifter):
         # the descriptor 176 bytes into the argument at 0x210).
         if byte_offset == 0xc0 and fn_name.startswith("nvjet_sm90_") and self.arg_info:
             param_bias = min(self.arg_info)
-        # NVJET's SM120 TMA descriptor address is bank-base + absolute offset.
-        # In the ID 67 HSH image, 0x400 and 0x440 are the two tensor maps
-        # inside the argument starting at 0x380 (parameter offsets 128 and 192).
-        if (byte_offset == 0x110 and self.sir_module.isa in ("sm_120", "sm_120a")
-                and fn_name.startswith("nvjet_sm120_") and self.arg_info):
-            param_bias = min(self.arg_info)
+        # NVJET uses the bank-0 base for absolute tensor-map offsets. SM120
+        # adds 0x400 / 0x440 for A/B. SM100's 1x1 NVJET FP8 epilogue adds
+        # 0x6c0 to this slot for the output map 832 bytes into parameter 0.
+        if byte_offset == 0x110 and self.arg_info:
+            isa = self.sir_module.isa
+            sm120 = isa in ("sm_120", "sm_120a") and fn_name.startswith("nvjet_sm120_")
+            sm100 = (isa in ("sm_100", "sm_100a") and min(self.arg_info) == 0x380
+                     and re.fullmatch(r"nvjet_sm100_[a-z0-9]+_64x64_128x13_1x1_h_bz_NTT", fn_name))
+            if sm100 or sm120:
+                param_bias = min(self.arg_info)
         if bank == 0 and param_bias is not None and \
                 isinstance(target_ty, self.ir.IntType) and target_ty.width == 64:
             i64 = self.ir.IntType(64)

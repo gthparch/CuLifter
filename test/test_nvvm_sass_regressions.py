@@ -308,6 +308,25 @@ def test_nvjet_parameter_base(sm, arg_base, driver_slot, nvjet):
         assert "cvta.param.u64" not in ptx
 
 
+@pytest.mark.parametrize("name,expected", [
+    ("nvjet_sm100_rqhsq_64x64_128x13_1x1_h_bz_NTT", True),
+    ("nvjet_sm100_qqsss_64x64_128x13_1x1_h_bz_NTT", True),
+    ("nvjet_sm100_unverified_1x2", False),
+    ("nvjet_sm120_rqhsq_64x64_128x13_1x1_h_bz_NTT", False),
+])
+def test_sm100_nvjet_absolute_output_tensor_map(name, expected):
+    ptx = lift_ptx([
+        "LDC.64 R2, c[0x0][0x380]", "LDCU.64 UR26, c[0x0][0x110]",
+        "UIADD3.64 UR26, UPT, UPT, UR26, 0x6c0, URZ", "STG.E.64 [R2.64], UR26",
+    ], 100, name=name)
+    if expected:
+        assert "cvta.param.u64" in ptx
+        # Folded offset from the sole kernel argument to the store map.
+        assert re.search(r"(?:add\.s64|add\.u64)\s+[^;]+, (?:832|-896);", ptx)
+    else:
+        assert "cvta.param.u64" not in ptx
+
+
 @pytest.mark.parametrize("opcode,ptx_op", [
     ("QMMA.16832.F32.E4M3.E5M2", "mma.sync.aligned.m16n8k32.row.col.f32.e4m3.e5m2.f32"),
     ("HMMA.16816.F32.BF16", "mma.sync.aligned.m16n8k16.row.col.f32.bf16.bf16.f32"),
